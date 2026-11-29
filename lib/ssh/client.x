@@ -29,9 +29,10 @@
   ssh-kex-names ssh-cipher-names ssh-mac-names ssh-algorithms! ssh-zlib ssh-compression! ssh-compression)
 (import ssh/session ssh-session-run! ssh-session-control-listen ssh-disconnect!)
 (import ssh/keys ssh-key-file-sealed? ssh-key-wrong-passphrase ssh-identity-read-file ssh-pubkey-of-key-file)
-(import ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add!)
+(import ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add! ssh-known-cas ssh-known-ca)
 (import ssh/keygen ssh-blob-fingerprint)
-(import ssh/pubkey ssh-pubkey-blob ssh-pubkey-label ssh-pubkey-algorithms ssh-pubkey-base64 ssh-pubkey-type)
+(import ssh/pubkey ssh-pubkey-blob ssh-pubkey-label ssh-pubkey-algorithms ssh-pubkey-base64 ssh-pubkey-type
+  ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-cert-check)
 (import ssh/agent ssh-agent-connect ssh-agent-identities ssh-agent-identity)
 (import ssh/config ssh-config-read ssh-config-options ssh-config-first ssh-config-all ssh-config-faults
   ssh-config-tilde ssh-config-time ssh-config-patterns? ssh-config-ssh-keywords
@@ -130,13 +131,14 @@
         (List filter (fn (_ c) (if (str=? c "chacha20-poly1305@openssh.com") #t (not (null? (Str8 index-of "-gcm@" c))))) ssh-cipher-names))
       ((if (str=? q "mac") #t (str=? k "macs")) ssh-mac-names)
       ((if (str=? q "kex") #t (str=? k "kexalgorithms")) ssh-kex-names)
-      ((if (str=? q "key") #t (str=? q "key-plain")) keys)
-      ((str=? q "key-cert") (list ""))
+      ((str=? q "key") (List flat-map (fn (_ t) (list t (Str8 append t "-cert-v01@openssh.com"))) keys))
+      ((str=? q "key-plain") keys)
+      ((str=? q "key-cert") (List map (fn (_ t) (Str8 append t "-cert-v01@openssh.com")) keys))
       ((if (str=? q "key-sig") #t
          (List any? (fn (_ w) (str=? w k))
            (list "casignaturealgorithms" "pubkeyacceptedkeytypes" "pubkeyacceptedalgorithms" "hostkeyalgorithms"
                  "hostbasedkeytypes" "hostbasedacceptedkeytypes" "hostbasedacceptedalgorithms")))
-        (List append keys (list "rsa-sha2-256" "rsa-sha2-512")))
+        (List flat-map (fn (_ t) (list t (Str8 append t "-cert-v01@openssh.com"))) (List append keys (list "rsa-sha2-256" "rsa-sha2-512"))))
       ((str=? q "sig") sigs)
       ((str=? q "protocol-version") (list "2"))
       ((str=? q "compression") (list "none" ssh-zlib))
@@ -580,29 +582,69 @@
                    (do (%log (Str8 append "KnownHostsCommand " (first argv) " exited with status " (%num (first r)))) ())))
                (guard (e (pair 255 "")) (ssh-sys-output argv)))))))))
 
-; The host key algorithms offered, as OpenSSH orders them: those of the
-; types known_hosts already holds for this host first, so a known host
-; is not met by a key of another type; then the rest.  An ssh-rsa key is
-; offered as rsa-sha2-512 and rsa-sha2-256.
+; The host key algorithms offered, as OpenSSH's order_hostkeyalgs orders
+; them: the certificate algorithms, then the plain ones, as they are when
+; known_hosts holds a key of the first's type; otherwise first those of
+; the types it holds -- and every certificate algorithm when an
+; @cert-authority line names the host -- then the rest.  An ssh-rsa key
+; stands for rsa-sha2-512 and rsa-sha2-256 and their certificates.
+(def %hostkey-cert-names
+  (list "ssh-ed25519-cert-v01@openssh.com" "ecdsa-sha2-nistp256-cert-v01@openssh.com" "ecdsa-sha2-nistp384-cert-v01@openssh.com"
+        "ecdsa-sha2-nistp521-cert-v01@openssh.com" "rsa-sha2-512-cert-v01@openssh.com" "rsa-sha2-256-cert-v01@openssh.com"))
+(def %cert-suffix "-cert-v01@openssh.com")
+(def %cert-alg? (fn (_ a) (not (null? (Str8 index-of %cert-suffix a)))))
+; the key type an algorithm is signed by
+(def %alg-type
+  (fn (_ a)
+    (def plain (if (%cert-alg? a) (Str8 sub 0 (- (Str8 length a) (Str8 length %cert-suffix)) a) a))
+    (if (if (str=? plain "rsa-sha2-512") #t (str=? plain "rsa-sha2-256")) "ssh-rsa" plain)))
 (def %hostkey-order
   (fn (_ s)
     (def port (%get s (lit port)))
     (def name (ssh-known-name (if (null? (%get s (lit alias))) (%get s (lit hostname)) (%get s (lit alias))) port))
     (def ordered ((fn (_ k) (if (null? k) () (list k))) (%known-command s name "ORDER" ())))
-    (def known (List flat-map (fn (_ t) (if (str=? t "ssh-rsa") (list "rsa-sha2-512" "rsa-sha2-256") (list t)))
-                 (ssh-known-types (List append (%get s (lit known)) (%get s (lit global)) ordered) name)))
-    (def first-known (List filter (fn (_ a) (List any? (fn (_ k) (str=? k a)) known)) ssh-hostkey-names))
-    (List append first-known (List filter (fn (_ a) (not (List any? (fn (_ k) (str=? k a)) first-known))) ssh-hostkey-names))))
+    (def files (List append (%get s (lit known)) (%get s (lit global)) ordered))
+    (def known (ssh-known-types files name))
+    (def has? (fn (_ a) (List any? (fn (_ t) (str=? t (%alg-type a))) known)))
+    (def all (List append %hostkey-cert-names ssh-hostkey-names))
+    (if (has? (first all)) all
+      (do (def ca? (not (null? (ssh-known-cas files name))))
+          (def front? (fn (_ a) (if (if ca? (%cert-alg? a) #f) #t (has? a))))
+          (List append (List filter front? all) (List filter (fn (_ a) (not (front? a))) all))))))
 
 ; The server's key against known_hosts under StrictHostKeyChecking,
-; before any credential is sent: #t to go on.  A new host is recorded in
-; the first user file when accepted; a changed key is refused whatever
-; the policy.
+; before any credential is sent: #t to go on.  A host certificate whose
+; CA an @cert-authority line names for the host is checked as OpenSSH's
+; sshconnect checks it -- a host certificate, valid now, a principal
+; matching the host -- and one that is not, or whose CA no line names,
+; is taken for its plain key, as OpenSSH downgrades it, the reason it
+; failed said.
 (def %host-key-ok
   (fn (_ c s addr quiet tr)
+    (def key (ssh-host-key c))
+    (if (not (ssh-pubkey-cert? key)) (%host-plain-ok c s addr quiet tr key)
+      (do (def host (if (null? (%get s (lit alias))) (%get s (lit hostname)) (%get s (lit alias))))
+          (def name (ssh-known-name host (%get s (lit port))))
+          (def given ((fn (_ k) (if (null? k) () (list k))) (%known-command s name "HOSTNAME" key)))
+          (def files (List append (%get s (lit known)) (%get s (lit global)) given))
+          (def hit (ssh-known-ca files name (List ref 8 (ssh-pubkey-cert key))))
+          (def why (if (null? hit) () (ssh-cert-check key #t host (Sys now))))
+          (if (if (null? hit) #f (null? why))
+            (do (unless (null? tr)
+                  (do (tr (Str8 append "Host '" name "' is known and matches the " (ssh-pubkey-label key) " host certificate."))
+                      (tr (Str8 append "Found CA key in " (first hit) ":" (%num (List ref 1 hit))))))
+                #t)
+            (do (unless (null? why) (%log why))
+                (unless (null? tr) (tr "No matching CA found. Retry with plain key"))
+                (%host-plain-ok c s addr quiet tr (ssh-pubkey-plain key))))))))
+
+; A plain host key against known_hosts: a new host is recorded in the
+; first user file when accepted; a changed key is refused whatever the
+; policy.
+(def %host-plain-ok
+  (fn (_ c s addr quiet tr key)
     (def port (%get s (lit port)))
     (def name (ssh-known-name (if (null? (%get s (lit alias))) (%get s (lit hostname)) (%get s (lit alias))) port))
-    (def key (ssh-host-key c))
     (def fp (ssh-blob-fingerprint (ssh-pubkey-blob key)))
     (def label (ssh-pubkey-label key))
     (def known (%get s (lit known)))

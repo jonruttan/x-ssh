@@ -121,7 +121,10 @@ nistp521), for host keys and user keys, at either end.
   exchange and once the server's key is in, its output read as
   known_hosts lines).  A new
   host is asked about at the terminal under StrictHostKeyChecking ask,
-  as OpenSSH asks; a changed key is always refused.  A password is asked
+  as OpenSSH asks; a changed key is always refused.  A host certificate
+  is taken when an `@cert-authority` line names its CA for the host and
+  it is a host certificate, valid now, with a principal matching the
+  host; otherwise its plain key is checked, as OpenSSH checks it.  A password is asked
   at the terminal with echo off, or of SSH_ASKPASS as
   SSH_ASKPASS_REQUIRE says.  A key under a passphrase is offered by its
   public half, and its passphrase asked the same way only once the server
@@ -259,8 +262,10 @@ container or x-os; where a connection has to be relied on, use OpenSSH.
   `Crypt`.
 - **The client.**  A server's key is checked against known_hosts as
   StrictHostKeyChecking says, and a changed key is always refused.
+  A certificate's CA signature is checked as it is read.
 - **Random bytes** are read from `/dev/urandom`.
-- **Not served:** certificates, security-key (`sk-`) key types,
+- **Not served:** certificates at the server and user certificates at
+  the client, @revoked lines, security-key (`sk-`) key types,
   hostbased and GSSAPI authentication, keyboard-interactive at the
   server (OpenSSH's serves it only through PAM or BSD auth),
   IPv6, and a proxy client's agent forwarding, which

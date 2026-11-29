@@ -122,6 +122,8 @@
       (Err raise 'value "ssh: a packet ends before its field does" ()))))
 
 (def ssh-in-left (fn (_ in) (- (obj-ref in 3) (obj-ref in 2))))
+; Where the reader is in its buffer.
+(def ssh-in-at (fn (_ in) (obj-ref in 2)))
 
 (def ssh-get-byte
   (fn (_ in)
@@ -189,6 +191,6 @@
     ((fn (self i)
        (if (= i n) #t (if (= (%byte x (+ xs i)) (%byte y (+ ys i))) (self (+ i 1)) #f))) 0)))
 
-(provide ssh/bytes ssh-out ssh-put-byte ssh-put-bool ssh-put-uint32 ssh-put-bytes ssh-put-string ssh-put-text ssh-put-mpint ssh-put-names ssh-out-run
+(provide ssh/bytes ssh-in-at ssh-out ssh-put-byte ssh-put-bool ssh-put-uint32 ssh-put-bytes ssh-put-string ssh-put-text ssh-put-mpint ssh-put-names ssh-out-run
   ssh-in ssh-in-left ssh-in-buf ssh-get-byte ssh-get-bool ssh-get-uint32 ssh-get-string ssh-get-bytes ssh-get-text ssh-get-names
   ssh-copy ssh-join ssh-same-bytes?)

@@ -144,7 +144,12 @@ nistp521), for host keys and user keys, at either end.
   file's.  Served keywords: Port, ListenAddress, HostKey (Ed25519, RSA
   or ECDSA, one of each type, OpenSSH's or Dropbear's file; one under a
   passphrase is refused, as OpenSSH's sshd refuses it), PidFile,
-  AuthorizedKeysFile, PubkeyAcceptedAlgorithms, HostKeyAlgorithms,
+  AuthorizedKeysFile, TrustedUserCAKeys (a user certificate its CA
+  signed lets its user in when a principal is the user's name, as
+  OpenSSH's sshd checks it, its force-command, source-address and
+  permit-pty, -port-forwarding and -agent-forwarding extensions held to,
+  each refusal logged in OpenSSH's words), PubkeyAcceptedAlgorithms,
+  HostKeyAlgorithms,
   Ciphers, MACs, Compression (yes, delayed or no),
   PasswordAuthentication (checked against
   `/etc/shadow` with crypt(3)'s
@@ -266,7 +271,8 @@ container or x-os; where a connection has to be relied on, use OpenSSH.
   StrictHostKeyChecking says, and a changed key is always refused.
   A certificate's CA signature is checked as it is read.
 - **Random bytes** are read from `/dev/urandom`.
-- **Not served:** certificates at the server, certificates held by
+- **Not served:** host certificates at the server,
+  AuthorizedPrincipalsFile and AuthorizedPrincipalsCommand, certificates held by
   x-ssh's ssh-agent, @revoked lines, security-key (`sk-`) key types,
   hostbased and GSSAPI authentication, keyboard-interactive at the
   server (OpenSSH's serves it only through PAM or BSD auth),

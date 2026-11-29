@@ -12,7 +12,8 @@
 ; configuration -- the command line's options, then sshd_config, the
 ; first value holding -- listen, take each connection in a process of its
 ; own, exchange keys under the host key, let the user in by an Ed25519,
-; RSA or ECDSA key in an authorized_keys file or by the password in the
+; RSA or ECDSA key in an authorized_keys file, or a certificate a CA in
+; TrustedUserCAKeys signed, or by the password in the
 ; shadow file, as PermitRootLogin and the rest allow, and run the
 ; command an "exec" asks for in the user's shell, its standard input the
 ; channel's data and its output the channel's, its exit status sent back.
@@ -45,6 +46,7 @@
 (import x/sys/syslog)
 (import ssh/keygen ssh-key-fingerprint ssh-blob-fingerprint)
 (import ssh/pubkey ssh-pubkey-of ssh-pubkey-type ssh-pubkey-label ssh-pubkey-blob ssh-pubkey-algorithms ssh-pubkey-verify?
+  ssh-pubkey-base64 ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-cert-check
   ssh-identity-pubkey)
 (import x/sys/pty)
 (import ssh/sftp ssh-sftp-main ssh-sftp-options)
@@ -132,7 +134,7 @@
         (pair "match" "") (pair "forcecommand" "none") (pair "chrootdirectory" "none")
         (pair "authenticationmethods" "any") (pair "permitopen" "any") (pair "permitlisten" "any")
         (pair "authorizedkeyscommand" "none") (pair "authorizedprincipalsfile" "none")
-        (pair "authorizedprincipalscommand" "none") (pair "trustedusercakeys" "none") (pair "revokedkeys" "none")
+        (pair "authorizedprincipalscommand" "none") (pair "revokedkeys" "none")
         (pair "refuseconnection" "no") (pair "setenv" "none")))
 
 (def %port
@@ -221,7 +223,11 @@
           (pair (lit hostkey-algs) (ssh-config-algorithms lines "hostkeyalgorithms"
                                      (list "ssh-ed25519" "ecdsa-sha2-nistp256" "ecdsa-sha2-nistp384" "ecdsa-sha2-nistp521" "rsa-sha2-512" "rsa-sha2-256")))
           (pair (lit pubkey-algs) (ssh-config-algorithms lines "pubkeyacceptedalgorithms"
-                                    (list "ssh-ed25519" "ecdsa-sha2-nistp256" "ecdsa-sha2-nistp384" "ecdsa-sha2-nistp521" "rsa-sha2-512" "rsa-sha2-256")))
+                                    (list "ssh-ed25519-cert-v01@openssh.com" "ecdsa-sha2-nistp256-cert-v01@openssh.com"
+                                          "ecdsa-sha2-nistp384-cert-v01@openssh.com" "ecdsa-sha2-nistp521-cert-v01@openssh.com"
+                                          "rsa-sha2-512-cert-v01@openssh.com" "rsa-sha2-256-cert-v01@openssh.com"
+                                          "ssh-ed25519" "ecdsa-sha2-nistp256" "ecdsa-sha2-nistp384" "ecdsa-sha2-nistp521" "rsa-sha2-512" "rsa-sha2-256")))
+          (pair (lit user-cas) ((fn (_ p) (if (str=? (Str8 downcase p) "none") () p)) (ssh-config-one lines "trustedusercakeys" "none")))
           (pair (lit empty) (ssh-config-yes? lines "permitemptypasswords" #f))
           (pair (lit root) ((fn (_ v) (if (str=? v "without-password") "prohibit-password" v))
                              (ssh-config-choice lines "permitrootlogin" (list "yes" "no" "prohibit-password" "without-password" "forced-commands-only") "prohibit-password")))
@@ -253,6 +259,7 @@
                 (Str8 append "passwordauthentication " (yn (%get s (lit password))))
                 (Str8 append "pubkeyauthentication " (yn (%get s (lit pubkey))))
                 (Str8 append "pubkeyacceptedalgorithms " (Str8 join "," (%get s (lit pubkey-algs))))
+                (Str8 append "trustedusercakeys " (if (null? (%get s (lit user-cas))) "none" (%get s (lit user-cas))))
                 (Str8 append "ciphers " (Str8 join "," (%get s (lit ciphers))))
                 (Str8 append "macs " (Str8 join "," (%get s (lit macs))))
                 (Str8 append "compression " (yn (%get s (lit compression))))
@@ -301,6 +308,126 @@
               (if (if (null? at) #t (null? (rest at))) () (list (pair (first at) (first (rest at))))))
             (Str8 split "\n" text))))
       paths)))
+
+; --- user certificates ------------------------------------------------------
+;
+; A certificate lets its user in as OpenSSH's sshd lets it: TrustedUserCAKeys
+; names its CA, it is a user certificate within its times, its principals
+; name the user, its critical options are ones served and its
+; source-address takes the client's address.  Each refusal is logged in
+; OpenSSH's words.  What the user may do once in is a key's grant: (FORCE
+; PTY PORT AGENT), FORCE the command run in place of the one asked or (),
+; then whether a terminal, forwarding and the agent may be had -- a
+; certificate's force-command and its extensions; an authorized_keys key
+; grants all.
+
+(def %all-granted (list () #t #t #t))
+
+(def %words
+  (fn (_ line) (List filter (fn (_ w) (> (Str8 length w) 0)) (Str8 split " " (Str8 join " " (Str8 split "\t" line))))))
+
+; Whether a file's lines, TYPE BASE64 [COMMENT], name key.
+(def %key-in-file?
+  (fn (_ path key)
+    (def text (guard (e ()) (File read-all path)))
+    (def type (ssh-pubkey-type key))
+    (def b64 (ssh-pubkey-base64 key))
+    (if (null? text) #f
+      (List any? (fn (_ line) ((fn (_ ws) (if (< (List length ws) 2) #f (if (str=? (first ws) type) (str=? (List ref 1 ws) b64) #f))) (%words line)))
+        (Str8 split "\n" text)))))
+
+; An IPv4 address as a number, or () when it is not one.
+(def %ipv4
+  (fn (_ a)
+    (def ns (List map ssh-config-int-or-nil (Str8 split "." a)))
+    (if (if (= (List length ns) 4) (List all? (fn (_ n) (if (null? n) #f (<= n 255))) ns) #f)
+      (List fold (fn (_ acc n) (+ (* acc 256) n)) 0 ns)
+      ())))
+
+; A source-address list, ADDRESS or ADDRESS/BITS entries split by commas,
+; as ((NUMBER . BITS) ...); #f when an entry does not read, as
+; addr_match_cidr_list refuses it, host bits set past BITS among them.
+; An IPv6 entry reads as (() . BITS) and takes no address, IPv6 not being
+; served.
+(def %cidrs
+  (fn (_ text)
+    (def one
+      (fn (_ e)
+        (def at (Str8 index-of "/" e))
+        (def a (if (null? at) e (Str8 sub 0 at e)))
+        (def v6 (not (null? (Str8 index-of ":" a))))
+        (def bits (if (null? at) (if v6 128 32) (ssh-config-int-or-nil (Str8 sub (+ at 1) (- (Str8 length e) at 1) e))))
+        (def n (if v6 () (%ipv4 a)))
+        (match
+          ((null? bits) #f)
+          (v6 (if (<= bits 128) (pair () bits) #f))
+          ((if (null? n) #t (> bits 32)) #f)
+          ((not (= (<< (>> n (- 32 bits)) (- 32 bits)) n)) #f)
+          (#t (pair n bits)))))
+    (def es (List map one (Str8 split "," text)))
+    (if (List any? (fn (_ e) (not e)) es) #f es)))
+
+; Whether an address is among a source-address list's.
+(def %cidrs-take?
+  (fn (_ cidrs ip)
+    (def n (%ipv4 ip))
+    (if (null? n) #f
+      (List any? (fn (_ c) (if (null? (first c)) #f ((fn (_ k) (= (>> n k) (>> (first c) k))) (- 32 (rest c))))) cidrs))))
+
+; A certificate's options as OpenSSH's sshd reads them: (FORCE SOURCE PTY
+; PORT AGENT), SOURCE the source-address list or (); or, when one is
+; refused, logged, the reason the certificate is.
+(def %cert-options
+  (fn (_ c)
+    (def crit (List ref 6 c))
+    (def exts (List ref 7 c))
+    (def named (fn (_ k) (List filter (fn (_ p) (str=? (first p) k)) crit)))
+    (def bad (List find (fn (_ p) (not (List any? (fn (_ k) (str=? k (first p))) (list "force-command" "source-address" "verify-required")))) crit))
+    (def force (named "force-command"))
+    (def source (named "source-address"))
+    (def cidrs (if (null? source) () (%cidrs (rest (first source)))))
+    (def has (fn (_ k) (List any? (fn (_ p) (str=? (first p) k)) exts)))
+    (def refused (fn (_ m) (%log-at "error" m) "Invalid certificate options"))
+    (List for-each
+      (fn (_ p)
+        (unless (List any? (fn (_ k) (str=? k (first p)))
+                  (list "permit-X11-forwarding" "permit-agent-forwarding" "permit-port-forwarding" "permit-pty" "permit-user-rc" "no-touch-required"))
+          (%log (Str8 append "Certificate extension \"" (first p) "\" is not supported"))))
+      exts)
+    (match
+      ((> (List length force) 1) (refused "Certificate has multiple force-command options"))
+      ((> (List length source) 1) (refused "Certificate has multiple source-address options"))
+      ((not (if (null? cidrs) #t (pair? cidrs))) (refused "Certificate source-address contents invalid"))
+      ((not (null? bad)) (refused (Str8 append "Certificate critical option \"" (first bad) "\" is not supported")))
+      (#t (list (if (null? force) () (rest (first force))) cidrs
+                (has "permit-pty") (has "permit-port-forwarding") (has "permit-agent-forwarding"))))))
+
+; What a certificate grants user from ip under the settings, or () when
+; it lets no one in.
+(def %cert-grant
+  (fn (_ s key user ip)
+    (def cas (%get s (lit user-cas)))
+    (def c (ssh-pubkey-cert key))
+    (def ca (List ref 8 c))
+    (def ca-words (Str8 append (ssh-pubkey-label ca) " CA " (ssh-blob-fingerprint (ssh-pubkey-blob ca))))
+    (def refuse
+      (fn (_ reason)
+        (%log-at "error" (Str8 append "Refusing certificate ID \"" (List ref 2 c) "\" serial=" (%num (first c)) " signed by " ca-words ": " reason))
+        ()))
+    (match
+      ((null? cas) ())
+      ((not (%key-in-file? cas ca)) (do (%debug (Str8 append "CA " ca-words " is not listed in " cas)) ()))
+      (#t
+        (do (def why (ssh-cert-check key #f user (Sys now)))
+            (def o (if (null? why) (%cert-options c) why))
+            (match
+              ((str? o) (refuse o))
+              ((if (null? (List ref 1 o)) #f (not (%cidrs-take? (List ref 1 o) ip)))
+                (do (%log (Str8 append "cert: Authentication tried for " user " with valid certificate but not from a permitted source address (" ip ")."))
+                    (refuse "Refused by certificate options")))
+              (#t
+                (do (%log-at "verbose" (Str8 append "Accepted certificate ID \"" (List ref 2 c) "\" (serial " (%num (first c)) ") signed by " ca-words " via " cas))
+                    (pair (first o) (rest (rest o)))))))))))
 
 ; --- authentication (RFC 4252): publickey, Ed25519, RSA or ECDSA, and password
 
@@ -376,10 +503,12 @@
 
 ; Requests answered until one succeeds, for the user this server runs as,
 ; or, run as root, for any user the passwd file names: a key in the
-; user's authorized_keys file whose signature over the session id and the
+; user's authorized_keys file, or a certificate TrustedUserCAKeys's CA
+; signed for the user, whose signature over the session id and the
 ; request checks, or the user's password.  A key request with no
 ; signature asks whether the key would do, and is answered PK_OK when it
-; would.  MaxAuthTries failures disconnect.  Answers the user.
+; would.  MaxAuthTries failures disconnect.  Answers (USER . GRANT), GRANT
+; what the user may do as %cert-grant gives it.
 (def %authenticate
   (fn (_ c s from)
     (def sr (ssh-expect! c ssh-msg-service-request "SERVICE_REQUEST"))
@@ -419,7 +548,7 @@
                (fail user #t)))
          ((if (%get s (lit password)) (str=? method "password") #f)
            (if (%password-ok in user from s)
-             (do (%send c (%packet-of ssh-msg-userauth-success)) user)
+             (do (%send c (%packet-of ssh-msg-userauth-success)) (pair user %all-granted))
              (fail user #t)))
          ((if (%get s (lit pubkey)) (str=? method "publickey") #f)
            (do (def signed? (ssh-get-bool in))
@@ -427,18 +556,29 @@
                (def blob (ssh-get-string in))
                (def b64 (Base64 encode-bytes (%bytes (ssh-in-buf in) (first blob) (rest blob))))
                ; the key, of any type served, offered with an algorithm it
-               ; signs with and PubkeyAcceptedAlgorithms allows
+               ; signs with -- a certificate's with -cert-v01@openssh.com
+               ; after it -- and PubkeyAcceptedAlgorithms allows; then in
+               ; authorized_keys, or a certificate whose CA is trusted
                (def key (guard (e ()) (ssh-pubkey-of (ssh-in-buf in) (first blob) (rest blob))))
-               (def known
+               (def suffix (Str8 index-of "-cert-v01@openssh.com" alg))
+               (def plain-alg (if (null? suffix) alg (Str8 sub 0 suffix alg)))
+               (def cert? (if (null? key) #f (ssh-pubkey-cert? key)))
+               (def grant
                  (if (if (root-key? user) (not (null? key)) #f)
-                   (if (List any? (fn (_ a) (str=? a alg)) (ssh-pubkey-algorithms key))
-                     (if (List any? (fn (_ a) (str=? a alg)) (%get s (lit pubkey-algs)))
-                       (List any? (fn (_ k) (if (str=? (first k) (ssh-pubkey-type key)) (str=? (rest k) b64) #f)) (keys-of user))
-                       #f)
-                     #f)
-                   #f))
+                   (if (if (if cert? (not (null? suffix)) (null? suffix))
+                         (if (List any? (fn (_ a) (str=? a plain-alg)) (ssh-pubkey-algorithms key))
+                           (List any? (fn (_ a) (str=? a alg)) (%get s (lit pubkey-algs)))
+                           #f)
+                         #f)
+                     (match
+                       (cert? (%cert-grant s key user (first (Str8 split " " from))))
+                       ((List any? (fn (_ k) (if (str=? (first k) (ssh-pubkey-type key)) (str=? (rest k) b64) #f)) (keys-of user))
+                         %all-granted)
+                       (#t ()))
+                     ())
+                   ()))
                (match
-                 ((not known) (fail user #t))
+                 ((null? grant) (fail user #t))
                  ((not signed?)
                    (do (def ok (%packet-of %msg-userauth-pk-ok))
                        (ssh-put-text ok alg)
@@ -453,12 +593,19 @@
                        (ssh-put-string data (ssh-session-id c) 0 32)
                        (ssh-put-bytes data (first p) 0 (- (first sig) 4))
                        (def msg (ssh-out-run data))
+                       ; a certificate named by its plain key's fingerprint,
+                       ; then its ID, serial and CA
                        (def line (Str8 append " for " user " from " from " ssh2: " (ssh-pubkey-label key) " "
-                                              (ssh-blob-fingerprint (ssh-pubkey-blob key))))
+                                              (ssh-blob-fingerprint (ssh-pubkey-blob (ssh-pubkey-plain key)))
+                                              (if cert? ((fn (_ ct) (Str8 append " ID " (List ref 2 ct) " (serial " (%num (first ct)) ") CA "
+                                                                         (ssh-pubkey-label (List ref 8 ct)) " "
+                                                                         (ssh-blob-fingerprint (ssh-pubkey-blob (List ref 8 ct)))))
+                                                         (ssh-pubkey-cert key))
+                                                "")))
                        (if (ssh-pubkey-verify? key (list (first p) (first sig) (rest sig)) (list (first msg) 0 (rest msg)))
                          (do (%send c (%packet-of ssh-msg-userauth-success))
                              (%log (Str8 append "Accepted publickey" line))
-                             user)
+                             (pair user grant))
                          (do (%log (Str8 append "Failed publickey" line)) (fail user #t))))))))
          (#t (fail user #t))))
      0)))
@@ -546,10 +693,11 @@
 ; AcceptEnv's patterns, 10 the variables the client sent that they
 ; accept, as (NAME . VALUE), 11 the Subsystem lines, 12 whether
 ; AllowAgentForwarding serves the client's agent, 13 the forwarded
-; agent's socket as (FD PATH DIRECTORY), or ().
+; agent's socket as (FD PATH DIRECTORY), or (), 14 whether a terminal may
+; be had, 15 the command forced in place of the one asked, or ().
 (def %CHANNELS 1) (def %NEXT 2) (def %MOVED 3) (def %FORWARDING 4) (def %SESSION 5)
 (def %REMOTE 6) (def %GATEWAY 7) (def %LISTENERS 8) (def %ACCEPT 9) (def %ENV 10) (def %SUBSYSTEMS 11)
-(def %AGENT-OK 12) (def %AGENT 13)
+(def %AGENT-OK 12) (def %AGENT 13) (def %PTY-OK 14) (def %FORCE 15)
 (def %rn (fn (_ run i) (obj-ref run i)))
 (def %rn! (fn (_ run i v) (obj-set! run i v)))
 (def %min (fn (_ a b) (if (< a b) a b)))
@@ -878,10 +1026,26 @@
                       (when (null? (%ch ch %PTY))
                         (do (Sys nonblock! (List ref 1 kid)) (%ch! ch %IN #t)))))
                 (%reply c ch want-reply (not (null? kid)))))
+            ; the command started: a certificate's force-command in place of
+            ; the one asked, which is kept as SSH_ORIGINAL_COMMAND -- forced
+            ; internal-sftp served for a subsystem and refused otherwise,
+            ; as OpenSSH's sshd has it
             (def start!
-              (fn (_ command)
+              (fn (_ command original subsystem)
                 (def pty (%ch ch %PTY))
-                (started! (%spawn command sock (%rn run %ENV) pty (%ch ch %TERM) (%home (ssh-sys-me))) pty)))
+                (def home (%home (ssh-sys-me)))
+                (def force (%rn run %FORCE))
+                (def env (if (if (null? force) #t (null? original)) (%rn run %ENV)
+                           (List append (%rn run %ENV) (list (pair "SSH_ORIGINAL_COMMAND" original)))))
+                (def words (if (null? force) () (%words force)))
+                (unless (null? force) (%debug (Str8 append "Forced command (key-option) '" force "'")))
+                (match
+                  ((null? force) (started! (%spawn command sock env pty (%ch ch %TERM) home) pty))
+                  ((if (null? words) #f (str=? (first words) "internal-sftp"))
+                    (if subsystem
+                      (started! (%spawn-sftp (rest words) sock env home) ())
+                      (started! (%spawn "echo 'This service allows sftp connections only.' >&2; exit 1" sock env pty (%ch ch %TERM) home) pty)))
+                  (#t (started! (%spawn force sock env pty (%ch ch %TERM) home) pty)))))
             (match
               ; a subsystem (RFC 4254 6.5) by its Subsystem line: internal-sftp
               ; in a child of this server, any other command under the shell
@@ -892,23 +1056,27 @@
                       ((null? row)
                         (do (%log (Str8 append "subsystem request for " sub " failed, subsystem not found"))
                             (%reply c ch want-reply #f)))
-                      ((str=? (List ref 1 row) "internal-sftp")
+                      ((if (str=? (List ref 1 row) "internal-sftp") (null? (%rn run %FORCE)) #f)
                         (do (%debug (Str8 append "subsystem request for " sub " by internal-sftp"))
                             (started! (%spawn-sftp (rest (rest row)) sock (%rn run %ENV) (%home (ssh-sys-me))) ())))
                       (#t
                         (do (%debug (Str8 append "subsystem request for " sub " by " (List ref 1 row)))
-                            (start! (Str8 join " " (rest row))))))))
+                            (start! (Str8 join " " (rest row)) (Str8 join " " (rest row)) #t))))))
               ((if fresh (str=? name "exec") #f)
                 (do (def command (ssh-get-text in))
                     (%debug (Str8 append "exec: " command))
-                    (start! command)))
+                    (start! command command #f)))
               ((if fresh (str=? name "shell") #f)
                 (do (%debug (if (null? (%ch ch %PTY)) "shell" (Str8 append "shell on a terminal, " (first (%ch ch %TERM)))))
-                    (start! ())))
+                    (start! () () #f)))
               ; a terminal for the session (RFC 4254 6.2): TERM, the window
               ; in characters, then in pixels, and the client's modes; the
               ; pseudo-terminal is opened, and the modes set on it, as the
-              ; shell or command starts on it
+              ; shell or command starts on it -- unless the user's key
+              ; grants none
+              ((if fresh (if (str=? name "pty-req") (if (null? (%ch ch %PTY)) (not (%rn run %PTY-OK)) #f) #f) #f)
+                (do (%debug "Allocating a pty not permitted for this authentication.")
+                    (%reply c ch want-reply #f)))
               ((if fresh (if (str=? name "pty-req") (null? (%ch ch %PTY)) #f) #f)
                 (do (def term (ssh-get-text in))
                     (def cols (ssh-get-uint32 in))
@@ -986,21 +1154,24 @@
 ; The connection's channels served: until the session channel has
 ; closed both ways and no forward remains, or, with no session opened,
 ; until the connection ends, under the settings s: AllowTcpForwarding,
-; GatewayPorts, AcceptEnv and the clocks.
+; GatewayPorts, AcceptEnv and the clocks, and the grant the user's key gave.
 (def %serve-session
-  (fn (_ c sock s)
-    (def run (Vector make 13 ()))
+  (fn (_ c sock s grant)
+    (def run (Vector make 15 ()))
     (def tcp (%get s (lit tcp)))
     (def limits (%get s (lit limits)))
     ; a write to a command gone fails rather than ending the connection
     ((fn (_ p) (unless (null? p) (Sys signal p (Sys sig-ign)))) (%signal-number "PIPE"))
     (ssh-clocks-start!)
     (%rn! run %CHANNELS ()) (%rn! run %NEXT 0) (%rn! run %MOVED 0)
-    (%rn! run %FORWARDING (if (str=? tcp "all") #t (str=? tcp "local"))) (%rn! run %SESSION ())
-    (%rn! run %REMOTE (if (str=? tcp "all") #t (str=? tcp "remote"))) (%rn! run %GATEWAY (%get s (lit gateway)))
+    ; what the key's grant allows, within what the settings do
+    (def port-ok (List ref 2 grant))
+    (%rn! run %FORWARDING (if port-ok (if (str=? tcp "all") #t (str=? tcp "local")) #f)) (%rn! run %SESSION ())
+    (%rn! run %REMOTE (if port-ok (if (str=? tcp "all") #t (str=? tcp "remote")) #f)) (%rn! run %GATEWAY (%get s (lit gateway)))
     (%rn! run %LISTENERS ()) (%rn! run %ACCEPT (%get s (lit accept))) (%rn! run %ENV ())
     (%rn! run %SUBSYSTEMS (%get s (lit subsystems)))
-    (%rn! run %AGENT-OK (%get s (lit agent))) (%rn! run %AGENT ())
+    (%rn! run %AGENT-OK (if (List ref 3 grant) (%get s (lit agent)) #f)) (%rn! run %AGENT ())
+    (%rn! run %PTY-OK (List ref 1 grant)) (%rn! run %FORCE (first grant))
     ; the forwarded agent's socket goes however the connection ends
     (guard (e (do (%agent-gone! run) (error e)))
       ((fn (self)
@@ -1121,13 +1292,14 @@
     (def from (Str8 append (first peer) " port " (%num (rest peer))))
     (%log-at "verbose" (Str8 append "Connection from " from))
     (def c (ssh-open fd ()))
-    (def user
+    (def got
       (guard (e ())
         (ssh-exchange-versions! c)
         (ssh-algorithms! c (%get s (lit ciphers)) (%get s (lit macs)))
         (ssh-compression! c (if (%get s (lit compression)) (list "none" ssh-zlib) (list "none")))
         (ssh-kex-server! c keys (%get s (lit hostkey-algs)))
         (%authenticate c s from)))
+    (def user (if (null? got) () (first got)))
     (if (null? user)
       (%log (Str8 append "Connection closed by " from " [preauth]"))
       (do (def done (Str8 append "Disconnected from user " user " " from))
@@ -1135,7 +1307,7 @@
                                  ((str=? (Err text e) "idle") (Str8 append done ": the channels were idle past ChannelTimeout"))
                                  (#t (Str8 append done ": " (Err text e)))))
                   (%become! user)
-                  (%serve-session c fd s)
+                  (%serve-session c fd s (rest got))
                   done))))
     (Socket close fd)))
 

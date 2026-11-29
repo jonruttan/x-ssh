@@ -48,6 +48,12 @@
 #   clocks    a client asking a keepalive each second the server answers, a
 #             client ending on its own ChannelTimeout, and a server with a
 #             ChannelTimeout closing an idle client
+#   certificates  OpenSSH's client against an x-ssh server and OpenSSH's sshd
+#             each trusting a user CA, with no authorized keys: a good
+#             certificate, another principal, expired, not yet valid,
+#             force-command, no-pty, source-address taken and refused, a
+#             critical option not served, an unknown extension, another CA,
+#             no-port-forwarding; output, status and log lines compared
 #   test      -t passes a sound configuration and refuses AllowUsers
 #   sealed    a host key under a passphrase refused as OpenSSH's sshd refuses
 #             it (sshd -t, beside the system's /usr/sbin/sshd)
@@ -70,7 +76,9 @@ kill_tree() {
 srvpid=
 bgpid=
 fwdpid=
-trap 'kill_tree $srvpid; kill_tree $fwdpid; kill $bgpid 2>/dev/null; rm -rf "$fx"' EXIT
+xcertpid=
+ocertpid=
+trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill $bgpid ${ocertpid:-} 2>/dev/null; rm -rf "$fx"' EXIT
 "$db/dropbearkey" -t ed25519 -f "$fx/hostkey" > /dev/null 2>&1
 "$db/dropbearkey" -t ed25519 -f "$fx/dbkey" > /dev/null 2>&1
 ssh-keygen -q -t ed25519 -N '' -C x-ssh-server -f "$fx/osshkey"
@@ -479,6 +487,84 @@ if [ $took -lt 40 ] && grep -q 'idle past ChannelTimeout' "$fx/idle.log"; then
 else
 	fail "clocks: the ChannelTimeout server kept the client ${took}s"; cat "$fx/idle.log" >&2
 fi
+
+# certificates: an x-ssh server and OpenSSH's sshd, each trusting a user
+# CA and with no authorized keys, so a certificate alone lets a user in;
+# each case run by OpenSSH's client against both, the output, the status
+# and the log's certificate lines compared
+ssh-keygen -q -t ed25519 -N '' -f "$fx/certhost"
+ssh-keygen -q -t ed25519 -N '' -C user-ca -f "$fx/uca"
+ssh-keygen -q -t ed25519 -N '' -C other-ca -f "$fx/oca"
+printf '#!/bin/sh\necho "forced: $SSH_ORIGINAL_COMMAND"\n' > "$fx/forced"
+chmod +x "$fx/forced"
+mkdir -p "$fx/uc"
+# NAME|the CA|ssh-keygen's options for the certificate|the client's arguments
+certcases="good|uca||echo in
+principal|uca|-n nobody|echo in
+expired|uca|-V 20200101:20200102|echo in
+not yet valid|uca|-V +52w:+104w|echo in
+force-command|uca|-O force-command=$fx/forced|echo asked
+no-pty|uca|-O no-pty|-tt tty
+source-address taken|uca|-O source-address=127.0.0.0/8,10.1.2.3|echo in
+source-address refused|uca|-O source-address=10.0.0.0/8|echo in
+critical option|uca|-O critical:frob@example.com=x|echo in
+extension|uca|-O extension:custom@example.com|echo in
+other CA|oca||echo in
+no-port-forwarding|uca|-O no-port-forwarding|-W 127.0.0.1:22"
+i=0
+while IFS='|' read -r name ca opts args; do
+	i=$((i + 1))
+	ssh-keygen -q -t ed25519 -N '' -C "c$i" -f "$fx/uc/c$i"
+	case $opts in -n\ *) n= ;; *) n="-n $user" ;; esac
+	# shellcheck disable=SC2086
+	ssh-keygen -q -s "$fx/$ca" -I "c$i" $n $opts "$fx/uc/c$i.pub"
+done <<CASES
+$certcases
+CASES
+xport=$((port + 40))
+cport=$((port + 41))
+"$X" -l ssh -- sshd -D -e -f /dev/null -h "$fx/certhost" -p "$xport" -o ListenAddress=127.0.0.1 -o PidFile=none \
+	-o AuthorizedKeysFile=none -o PasswordAuthentication=no -o TrustedUserCAKeys="$fx/uca.pub" -o LogLevel=VERBOSE > "$fx/xcert.log" 2>&1 &
+xcertpid=$!
+printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s/certhost\nTrustedUserCAKeys %s/uca.pub\nAuthorizedKeysFile none\nPidFile none\nUsePAM no\nStrictModes no\nPerSourcePenalties no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel VERBOSE\n' \
+	"$cport" "$fx" "$fx" > "$fx/ocert_config"
+/usr/sbin/sshd -D -e -f "$fx/ocert_config" > "$fx/ocert.log" 2>&1 &
+ocertpid=$!
+started "$fx/xcert.log" "$xport"
+started "$fx/ocert.log" "$cport"
+# a log's certificate lines from a line on, ports taken out
+certlines() {
+	tail -n "+$2" "$1" | tr -d '\r' | grep -E 'Refusing certificate|Accepted certificate|Accepted publickey|Authentication tried|Certificate (critical option|extension)' \
+		| sed 's/ port [0-9]*//'
+}
+# OpenSSH's client through a port with case i's key: its output, then its status
+certrun() {
+	# shellcheck disable=SC2086
+	ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+		-o IdentitiesOnly=yes -o IdentityAgent=none -i "$fx/uc/c$i" -p "$1" -l "$user" $2 < /dev/null > "$fx/cert.out" 2>&1
+	s=$?
+	tr -d '\r' < "$fx/cert.out"
+	echo "status $s"
+}
+i=0
+while IFS='|' read -r name ca opts args; do
+	i=$((i + 1))
+	case $args in -W*) a="$args 127.0.0.1" ;; -tt*) a="-tt 127.0.0.1 ${args#-tt }" ;; *) a="127.0.0.1 $args" ;; esac
+	xl=$(($(wc -l < "$fx/xcert.log") + 1)); ol=$(($(wc -l < "$fx/ocert.log") + 1))
+	xo=$(certrun "$xport" "$a"); oo=$(certrun "$cport" "$a")
+	sleep 1
+	xg=$(certlines "$fx/xcert.log" "$xl"); og=$(certlines "$fx/ocert.log" "$ol")
+	if [ "$xo" = "$oo" ] && [ "$xg" = "$og" ]; then
+		echo "ok: certificates -- $name: $(printf '%s' "$xo" | tr '\n' ' ') ($(printf '%s\n' "$xg" | grep -c .) log lines alike)"
+	else
+		printf 'x-ssh:\n%s\n%s\nOpenSSH:\n%s\n%s\n' "$xo" "$xg" "$oo" "$og" > "$fx/client.err"
+		fail "certificates: $name"
+	fi
+done <<CASES
+$certcases
+CASES
+kill_tree $xcertpid
+kill $ocertpid 2>/dev/null
 
 # test: -t passes this configuration, and refuses one with AllowUsers
 sshd -t > "$fx/test.out" 2>&1

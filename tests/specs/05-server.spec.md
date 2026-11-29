@@ -30,7 +30,8 @@ pidfile /var/run/sshd.pid
 authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2
 passwordauthentication yes
 pubkeyauthentication yes
-pubkeyacceptedalgorithms ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+pubkeyacceptedalgorithms ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+trustedusercakeys none
 ciphers chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com
 macs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512
 compression yes
@@ -103,6 +104,20 @@ subsystem sftp internal-sftp -R
 ```
 ---
     ("/home/jon/.ssh/authorized_keys" "/etc/ssh/keys/jon" "/home/jon/k%")
+
+### a certificate's source-address: addresses and CIDR blocks, refused when one does not read
+
+An entry with host bits set past its length does not read, as OpenSSH's
+addr_match_cidr_list has it; an IPv6 entry reads and takes no address.
+
+```ssh
+(def %m (module ssh/server))
+(def %cidrs (eval (lit %cidrs) %m))
+(write (list (List map %cidrs (list "127.0.0.0/8,10.1.2.3" "10.1.2.3/8" "::1/128" "300.1.1.1" "" "1.2.3.4/33"))
+  (List map (fn (_ ip) ((eval (lit %cidrs-take?) %m) (%cidrs "127.0.0.0/8,10.1.2.3,::1") ip)) (list "127.0.0.1" "10.1.2.3" "10.1.2.4" "128.0.0.1"))))
+```
+---
+    ((((2130706432 . 8) (167838211 . 32)) #f ((() . 128)) #f #f #f) (#t #t #f #f))
 
 ## passwords
 

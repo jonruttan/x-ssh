@@ -364,8 +364,49 @@
           (when (null? kept) (ssh-config-bad l (Str8 append kw " leaves out every algorithm served")))
           kept))))
 
+; An IPv4 address as a number, or () when it is not one.
+(def ssh-config-ipv4
+  (fn (_ a)
+    (def ns (List map ssh-config-int-or-nil (Str8 split "." a)))
+    (if (if (= (List length ns) 4) (List all? (fn (_ n) (if (null? n) #f (<= n 255))) ns) #f)
+      (List fold (fn (_ acc n) (+ (* acc 256) n)) 0 ns)
+      ())))
+
+; An address list, as a certificate's source-address gives it: ADDRESS or
+; ADDRESS/BITS entries split by commas,
+; as ((NUMBER . BITS) ...); #f when an entry does not read, as
+; addr_match_cidr_list refuses it, host bits set past BITS among them.
+; An IPv6 entry reads as (() . BITS) and takes no address, IPv6 not being
+; served.
+(def ssh-config-cidrs
+  (fn (_ text)
+    (def one
+      (fn (_ e)
+        (def at (Str8 index-of "/" e))
+        (def a (if (null? at) e (Str8 sub 0 at e)))
+        (def v6 (not (null? (Str8 index-of ":" a))))
+        (def bits (if (null? at) (if v6 128 32) (ssh-config-int-or-nil (Str8 sub (+ at 1) (- (Str8 length e) at 1) e))))
+        (def n (if v6 () (ssh-config-ipv4 a)))
+        (match
+          ((null? bits) #f)
+          (v6 (if (<= bits 128) (pair () bits) #f))
+          ((if (null? n) #t (> bits 32)) #f)
+          ((not (= (<< (>> n (- 32 bits)) (- 32 bits)) n)) #f)
+          (#t (pair n bits)))))
+    (def es (List map one (Str8 split "," text)))
+    (if (List any? (fn (_ e) (not e)) es) #f es)))
+
+; Whether an address is among an address list's.
+(def ssh-config-cidrs-take?
+  (fn (_ cidrs ip)
+    (def n (ssh-config-ipv4 ip))
+    (if (null? n) #f
+      (List any? (fn (_ c) (if (null? (first c)) #f ((fn (_ k) (= (>> n k) (>> (first c) k))) (- 32 (rest c))))) cidrs))))
+
+
 (provide ssh/config ssh-config-words ssh-config-wild? ssh-config-patterns? ssh-config-time ssh-config-tilde
   ssh-config-read ssh-config-options ssh-config-first ssh-config-all ssh-config-faults
   ssh-config-sshd-keywords ssh-config-ssh-keywords
   ssh-config-line ssh-config-bad ssh-config-arg ssh-config-one ssh-config-choice ssh-config-yes? ssh-config-int-or-nil
-  ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-algorithms)
+  ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-algorithms
+  ssh-config-ipv4 ssh-config-cidrs ssh-config-cidrs-take?)

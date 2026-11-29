@@ -50,7 +50,7 @@
   ssh-in ssh-in-left ssh-in-buf ssh-get-byte ssh-get-bool ssh-get-uint32 ssh-get-string ssh-get-bytes ssh-get-text ssh-get-names
   ssh-copy ssh-join ssh-same-bytes?)
 (import ssh/pubkey ssh-pubkey-of ssh-pubkey-verify? ssh-pubkey-type ssh-pubkey-base64 ssh-pubkey-blob ssh-pubkey-algorithms
-  ssh-identity-pubkey ssh-identity-sign)
+  ssh-identity-pubkey ssh-identity-sign ssh-pubkey-cert?)
 
 (import x/core/doors obj-ref obj-set! str-byte-ref char->int str-make str->ptr ptr-set! int/)
 
@@ -921,24 +921,34 @@
     (ssh-trace c "keys in place")
     c))
 
+; The algorithms a host key is offered under: a certificate's its plain
+; ones with -cert-v01@openssh.com after them.
+(def %host-algs
+  (fn (_ id)
+    (def k (ssh-identity-pubkey id))
+    ((fn (_ as) (if (ssh-pubkey-cert? k) (List map (fn (_ a) (Str8 append a "-cert-v01@openssh.com")) as) as))
+     (ssh-pubkey-algorithms k))))
+
 ; The exchange as the server runs it: KEXINIT both ways, the client's
 ; ephemeral key in, ours out with our host key and our signature of the
 ; exchange hash, NEWKEYS both ways, and the keys in place -- ours to send
 ; the server-to-client key, as the client's is the other.  ids are the
-; host keys, as ssh/pubkey's identities: their algorithms that allowed
+; host keys, as ssh/pubkey's identities -- a host certificate's offered
+; under its -cert-v01@openssh.com algorithms, signed under the plain
+; ones (PROTOCOL.certkeys) -- their algorithms that allowed
 ; names are offered, in
 ; order, and the one agreed signs.
 (def ssh-kex-server!
   (fn (_ c ids allowed)
     (def offered (List filter (fn (_ a) (List any? (fn (_ x) (str=? x a)) allowed))
-                   (List flat-map (fn (_ id) (ssh-pubkey-algorithms (ssh-identity-pubkey id))) ids)))
+                   (List flat-map %host-algs ids)))
     (def is (%kexinit c offered ()))
     (ssh-send-packet! c (first is) (rest is))
     (def ic (ssh-expect! c ssh-msg-kexinit "KEXINIT"))
     (def agreed (%read-kexinit c ic #t offered))
     (%agreed-compression! c (List ref 3 agreed) #t)
     (def alg (List ref 1 (List ref 1 agreed)))
-    (def id (List find (fn (_ i) (List any? (fn (_ a) (str=? a alg)) (ssh-pubkey-algorithms (ssh-identity-pubkey i)))) ids))
+    (def id (List find (fn (_ i) (List any? (fn (_ a) (str=? a alg)) (%host-algs i))) ids))
     (def blob (ssh-pubkey-blob (ssh-identity-pubkey id)))
     ; a client that guessed another exchange sent its packet already
     (when (first agreed) (ssh-next-packet! c))
@@ -963,7 +973,7 @@
     (ssh-put-string hin qs 0 32)
     (ssh-put-mpint hin shared 0 32)
     (def h (%sha256-out hin))
-    (def sigr ((fn (_ s) (pair (ssh-copy (first s) (List ref 1 s) (List ref 2 s)) (List ref 2 s))) (ssh-identity-sign id (list h 0 32) alg)))
+    (def sigr ((fn (_ s) (pair (ssh-copy (first s) (List ref 1 s) (List ref 2 s)) (List ref 2 s))) (ssh-identity-sign id (list h 0 32) (%sig-alg alg))))
     (def reply (ssh-out))
     (ssh-put-byte reply ssh-msg-kex-ecdh-reply)
     (ssh-put-string reply (first ksr) 0 (rest ksr))
@@ -1104,6 +1114,13 @@
     (ssh-put-string out (first blob) (List ref 1 blob) (List ref 2 blob))
     (ssh-out-run out)))
 
+; The signature algorithm an algorithm is signed as: a certificate's
+; without its -cert-v01@openssh.com.
+(def %sig-alg
+  (fn (_ alg)
+    (def at (Str8 index-of "-cert-v01@openssh.com" alg))
+    (if (null? at) alg (Str8 sub 0 at alg))))
+
 ; Whether the server would take a key, asked before it is signed with:
 ; the request without its signature, answered as %auth-answer has it.
 ; What a key sealed under a passphrase is offered with, so the
@@ -1117,7 +1134,9 @@
 
 ; The request signed with an identity (ssh/pubkey's) as alg, and its
 ; answer as %auth-answer has it.  What is signed: the session id as a
-; string, then the request itself (RFC 4252 7).
+; string, then the request itself (RFC 4252 7).  A certificate is offered
+; as its algorithm, TYPE-cert-v01@openssh.com, and signed by its key as
+; the plain algorithm.
 (def ssh-auth-publickey!
   (fn (_ c user id alg)
     (def br (%pk-request user (ssh-identity-pubkey id) alg #t))
@@ -1125,7 +1144,7 @@
     (ssh-put-string signed (%slot c 7) 0 32)
     (ssh-put-bytes signed (first br) 0 (rest br))
     (def sgr (ssh-out-run signed))
-    (def sig (ssh-identity-sign id (list (first sgr) 0 (rest sgr)) alg))
+    (def sig (ssh-identity-sign id (list (first sgr) 0 (rest sgr)) (%sig-alg alg)))
     (def req (ssh-out))
     (ssh-put-bytes req (first br) 0 (rest br))
     (ssh-put-string req (first sig) (List ref 1 sig) (List ref 2 sig))

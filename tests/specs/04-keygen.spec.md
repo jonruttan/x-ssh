@@ -5,7 +5,8 @@
 The key tool's line, and keys read and written: a key file OpenSSH's
 ssh-keygen wrote and one Dropbear's dropbearkey wrote, read back; the
 public line, fingerprint and randomart `ssh-keygen -l -v` printed for a
-key; the private key file written, read back.  Making keys and the
+key; the private key file written, read back; -s's certificate options
+and validity.  Making keys and certificates and the
 files themselves, read by OpenSSH's tool, are proven live, by
 tests/oracle/client.sh.  A public key from its secret costs seconds
 pure-x, so the file is weighted.
@@ -183,3 +184,38 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMyaRFRPx6NmxOjjOye/6UtsYWQ4LGlAMH5D0sABGKOv
 ```
 ---
     ((('generate "k" () "pw" #f 4 "ed25519" 256) 0) (('passphrase "k" () () 8) 0) ("Invalid number: x (invalid)\n" 255) ("Invalid number: 0 (too small)\n" 255))
+
+## certificates: -s
+
+### the line: -s's CA, -I, -h, -n, -V, -z, each -O, -P, -q and the keys
+
+```ssh
+(write (first (rest (ssh-plan (list "ssh-keygen" "-s" "ca" "-I" "id" "-h" "-n" "jon,alice" "-V" "+52w" "-z" "+5"
+                                    "-O" "no-pty" "-O" "force-command=/bin/true" "k.pub" "l.pub")))))
+```
+---
+    ('certify "ca" "id" #t "jon,alice" "+52w" "+5" ("no-pty" "force-command=/bin/true") () #f ("k.pub" "l.pub"))
+
+### -O's options: a user's every permit- to start, a host's none, each list in name order; one not served refused in ssh-keygen's words
+
+```ssh
+(def %opts (eval (lit %cert-options) (module ssh/keygen)))
+(write (list (%opts (list "no-pty" "force-command=/bin/true" "source-address=10.0.0.0/8" "extension:z@x=1" "critical:a@x") #f)
+             (%opts (list "clear" "permit-pty") #f)
+             (%opts () #t)
+             (guard (e (e msg)) (%opts (list "bogus") #f))
+             (guard (e (e msg)) (%opts (list "source-address=10.1.2.3/8") #f))))
+```
+---
+    (((("a@x") ("force-command" . "/bin/true") ("source-address" . "10.0.0.0/8")) (("permit-X11-forwarding") ("permit-agent-forwarding") ("permit-port-forwarding") ("permit-user-rc") ("z@x" . "1"))) (() (("permit-pty"))) (() ()) "Unsupported certificate option \"bogus\"" "Invalid source-address list")
+
+### -V's validity: always, forever, relative, absolute in UTC, +span alone from the minute before; one that does not read refused in ssh-keygen's words
+
+```ssh
+(def %m (module ssh/keygen))
+(write (list (List map (fn (_ v) (guard (e (e msg)) ((eval (lit %validity) %m) v 1800000000)))
+               (list "always:forever" "-1d:+1w" "20300101Z:forever" "+1h" "x" "+1x" "forever:always" "+1d:-1d"))
+             ((eval (lit %span) %m) "1w2d3h4m5s")))
+```
+---
+    (((0 . -1) (1799913600 . 1800604800) (1893456000 . -1) (1799999940 . 1800003600) "Invalid certificate life specification x" "Invalid relative certificate life +1x" "Invalid from time \"forever\"" "Empty certificate validity interval") 788645)

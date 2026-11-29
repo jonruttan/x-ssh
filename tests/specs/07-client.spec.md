@@ -279,14 +279,14 @@ tests/oracle/client.sh and tests/oracle/server.sh.
 ---
     (() () ("command-line: line 1: addressfamily is not served"))
 
-### -Q's answers: kex by either name, key-sig, no certificates, an unknown query
+### -Q's answers: kex by either name, key-sig, the certificate types, an unknown query
 
 ```ssh
 (import ssh/client ssh-client-query)
 (write (List map ssh-client-query (list "kex" "KexAlgorithms" "key-sig" "key-cert" "nope")))
 ```
 ---
-    (("curve25519-sha256" "curve25519-sha256@libssh.org") ("curve25519-sha256" "curve25519-sha256@libssh.org") ("ssh-ed25519" "ecdsa-sha2-nistp256" "ecdsa-sha2-nistp384" "ecdsa-sha2-nistp521" "ssh-rsa" "rsa-sha2-256" "rsa-sha2-512") ("") 'unsupported)
+    (("curve25519-sha256" "curve25519-sha256@libssh.org") ("curve25519-sha256" "curve25519-sha256@libssh.org") ("ssh-ed25519" "ssh-ed25519-cert-v01@openssh.com" "ecdsa-sha2-nistp256" "ecdsa-sha2-nistp256-cert-v01@openssh.com" "ecdsa-sha2-nistp384" "ecdsa-sha2-nistp384-cert-v01@openssh.com" "ecdsa-sha2-nistp521" "ecdsa-sha2-nistp521-cert-v01@openssh.com" "ssh-rsa" "ssh-rsa-cert-v01@openssh.com" "rsa-sha2-256" "rsa-sha2-256-cert-v01@openssh.com" "rsa-sha2-512" "rsa-sha2-512-cert-v01@openssh.com") ("ssh-ed25519-cert-v01@openssh.com" "ecdsa-sha2-nistp256-cert-v01@openssh.com" "ecdsa-sha2-nistp384-cert-v01@openssh.com" "ecdsa-sha2-nistp521-cert-v01@openssh.com" "ssh-rsa-cert-v01@openssh.com") 'unsupported)
 
 ### KnownHostsCommand's words, split as OpenSSH splits them
 

@@ -12,8 +12,10 @@
 ; type in each file the configuration names: the same key is known,
 ; another is a changed key -- refused, since that is what a man in the
 ; middle looks like -- and none is an unknown host, recorded in the
-; first file when the policy accepts it.  Blank lines, comments and
-; @-markers are passed over; hashed names (`|1|...`) match nothing, so a
+; first file when the policy accepts it.  A host certificate is checked
+; against the CA keys `@cert-authority` lines name for the host, their
+; host patterns matched as OpenSSH matches them.  Blank lines, comments and
+; other @-markers are passed over; hashed names (`|1|...`) match nothing, so a
 ; host known only by its hash is unknown here.
 
 (module ssh/known)
@@ -22,6 +24,7 @@
 (import x/sys/posix)
 (import x/codec/base64)
 (import ssh/pubkey ssh-pubkey-type ssh-pubkey-base64)
+(import ssh/config ssh-config-patterns?)
 
 (import x/core/doors str-byte-ref char->int str-byte-len)
 
@@ -90,6 +93,32 @@
       (List flat-map (fn (_ f) (List flat-map (fn (_ l) ((fn (_ e) (if (null? e) () (list (first e)))) (%entry (rest l) name))) (%lines f)))
         files))))
 
+
+; The CA keys `@cert-authority PATTERNS TYPE KEY` lines vouch for a name
+; by: ((TYPE KEY64 FILE NO) ...), PATTERNS a comma list matched as
+; OpenSSH matches a host, case aside, `*` and `?` wild and `!` negating.
+(def ssh-known-cas
+  (fn (_ files name)
+    (List flat-map
+      (fn (_ f)
+        (List flat-map
+          (fn (_ l)
+            (def ws (%words (rest l)))
+            (if (if (< (List length ws) 4) #t (not (str=? (first ws) "@cert-authority"))) ()
+              (if (ssh-config-patterns? (Str8 split "," (List ref 1 ws)) name)
+                (list (list (List ref 2 ws) (List ref 3 ws) (if (pair? f) (first f) f) (first l)))
+                ())))
+          (%lines f)))
+      files)))
+
+; The @cert-authority line vouching for name by a CA key: (FILE NO), or ().
+(def ssh-known-ca
+  (fn (_ files name ca)
+    (def type (ssh-pubkey-type ca))
+    (def want (ssh-pubkey-base64 ca))
+    ((fn (_ e) (if (null? e) () (List drop 2 e)))
+     (List find (fn (_ e) (if (str=? (first e) type) (str=? (List ref 1 e) want) #f)) (ssh-known-cas files name)))))
+
 ; The key recorded for the name in path, its directory made if missing.
 (def ssh-known-add!
   (fn (_ path name key)
@@ -117,4 +146,4 @@
           (File write-all path body)))
     (List map first gone)))
 
-(provide ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add! ssh-known-find ssh-known-remove!)
+(provide ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add! ssh-known-find ssh-known-remove! ssh-known-cas ssh-known-ca)

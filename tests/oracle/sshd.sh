@@ -23,6 +23,12 @@
 #            yes the file removed and the socket made
 #   refused  the server refusing a remote socket in a file's place:
 #            OpenSSH's client's warning
+#   host certificates  a second sshd with a HostCertificate, each case
+#            run by x-ssh's client and OpenSSH's under StrictHostKeyChecking
+#            yes, their output and status the same: an @cert-authority
+#            line and a principal naming the host, a principal pattern, a
+#            principal elsewhere, an expired certificate, the plain key
+#            known, another CA named
 #   compression  -C: 120000-odd bytes of text and random bytes through
 #            cat both ways under zlib@openssh.com, the trace saying so;
 #            Compression no leaving it off
@@ -43,7 +49,7 @@ kill_tree() {
 dpid=
 cpid=
 spid=
-trap 'kill $dpid 2>/dev/null; kill_tree $cpid; kill_tree $spid; rm -rf "$fx"' EXIT
+trap 'kill $dpid ${cpid2:-} 2>/dev/null; kill_tree $cpid; kill_tree $spid; rm -rf "$fx"' EXIT
 ssh-keygen -q -t ed25519 -N '' -f "$fx/hostkey"
 ssh-keygen -q -t ed25519 -N '' -C x-ssh-sshd -f "$fx/userkey"
 cp "$fx/userkey.pub" "$fx/authorized_keys"
@@ -189,6 +195,46 @@ else
 	echo "$ours" > "$fx/client.err"
 	fail "refused: x-ssh said the above, OpenSSH '$theirs'"
 fi
+
+# host certificates: OpenSSH's sshd serving a host certificate, each case
+# run by x-ssh's client and by OpenSSH's, their output and status compared
+ssh-keygen -q -t ed25519 -N '' -f "$fx/hca"
+ssh-keygen -q -t ed25519 -N '' -C hcert -f "$fx/hcert"
+cport=$((port + 10))
+cpid2=
+certd() {
+	kill $cpid2 2>/dev/null; cpid2=
+	rm -f "$fx/hcert-cert.pub"
+	ssh-keygen -q -s "$fx/hca" -I "x-ssh test host" -h "$@" "$fx/hcert.pub"
+	printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s/hcert\nHostCertificate %s/hcert-cert.pub\nAuthorizedKeysFile %s/authorized_keys\nPidFile %s/sshd2.pid\nUsePAM no\nStrictModes no\n' \
+		"$cport" "$fx" "$fx" "$fx" "$fx" > "$fx/sshd2_config"
+	"$sshd" -D -e -f "$fx/sshd2_config" > "$fx/sshd2.log" 2>&1 &
+	cpid2=$!
+	waitport $cport
+}
+# each client with known_hosts holding $1 alone, StrictHostKeyChecking yes
+both() {
+	printf '%s\n' "$1" > "$fx/kh"
+	copts="-F none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$fx/kh -o GlobalKnownHostsFile=/dev/null -p $cport -i $fx/userkey -l $user"
+	HOME="$home" "$X" -l ssh -- ssh $copts 127.0.0.1 echo in > "$fx/both.out" 2>&1 < /dev/null; xs=$?; xo=$(said < "$fx/both.out")
+	ssh $copts 127.0.0.1 echo in > "$fx/both.out" 2>&1 < /dev/null; os=$?; oo=$(said < "$fx/both.out")
+}
+ca="@cert-authority * $(cut -d' ' -f1,2 "$fx/hca.pub")"
+plain="[127.0.0.1]:$cport $(cut -d' ' -f1,2 "$fx/hcert.pub")"
+for case in "good|-n 127.0.0.1|$ca" "pattern|-n 127.0.0.*|$ca" "principal|-n elsewhere|$ca" "expired|-n 127.0.0.1 -V 20200101:20200102|$ca" \
+	"plain|-n 127.0.0.1|$plain" "other CA|-n 127.0.0.1|@cert-authority * $(cut -d' ' -f1,2 "$fx/userkey.pub")"; do
+	label=${case%%|*}; rest=${case#*|}; signing=${rest%%|*}; line=${rest#*|}
+	# shellcheck disable=SC2086
+	certd $signing
+	both "$line"
+	if [ "$xo" = "$oo" ] && [ "$xs" = "$os" ]; then
+		echo "ok: host certificates -- $label: $(printf '%s' "$xo" | tr '\n' ' ')"
+	else
+		printf 'x-ssh: %s\nOpenSSH: %s\n' "$xo" "$oo" > "$fx/client.err"
+		fail "host certificates: $label"
+	fi
+done
+kill $cpid2 2>/dev/null
 
 # compression: -C against OpenSSH's server, text and random bytes each way
 awk 'BEGIN { for (i = 0; i < 20000; i++) printf "line %d of the compressed text\n", i }' > "$fx/z.in"

@@ -152,3 +152,53 @@ and `-t ecdsa -b 521` made, their private files read; the signatures
 ```
 ---
     ((#t #t) (#t #t) (#t #t) (#t #t) (#t "rsa@spec") (#t "ecdsa@spec") (#t "ecdsa521@spec"))
+
+## certificates
+
+`ssh-keygen -s` signed these with one Ed25519 CA: an Ed25519 host
+certificate, serial 7, valid from 2026-01-01 to 2027-01-01, for
+`localhost` and `*.example.com`; and an ECDSA user certificate, serial 9,
+valid forever, for jon and alice, with force-command and no-pty, so
+four of the five default extensions.
+
+### a certificate reads as its key: its type, its parts, the CA, and the plain key it is of
+
+```ssh
+(import ssh/pubkey ssh-pubkey-of-line ssh-pubkey-type ssh-pubkey-label ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-pubkey-base64)
+(def host (ssh-pubkey-of-line "ssh-ed25519-cert-v01@openssh.com" "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAILXnyLx9W2zTvDlEiePb3qrzZOIXsIsTNC4E1yKkrcZNAAAAINsNjiDtBHfShprPJc6AMDbvDfEqQbFk16iLbk+iw5AvAAAAAAAAAAcAAAACAAAACXNwZWMtaG9zdAAAAB4AAAAJbG9jYWxob3N0AAAADSouZXhhbXBsZS5jb20AAAAAaVW5AAAAAABrNuyAAAAAAAAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACB9iUe7Ej16HB+9W6tQAndDVyxVT3WTQiw3PLItp5a45wAAAFMAAAALc3NoLWVkMjU1MTkAAABAMJa6Wt+cp0dyhz6uEb917LzCsGzbL9LNVp7vkdz94yW5JjRJi6NwsqnVDDfYi4JHht9ngo6k745LT5a0n/R3CA=="))
+(def user (ssh-pubkey-of-line "ecdsa-sha2-nistp256-cert-v01@openssh.com" "AAAAKGVjZHNhLXNoYTItbmlzdHAyNTYtY2VydC12MDFAb3BlbnNzaC5jb20AAAAgUbNQAASc+4+lUw//1igpmedHySCTjM9grS/BDQRjxv8AAAAIbmlzdHAyNTYAAABBBGQeD5wv9VyPCd7WPa7Ap6CPzt3uzeTST8pyZouDPgumGAkAekI6oFz1VifuYQgPwxwrg0hRDqeqtMo9h7749rUAAAAAAAAACQAAAAEAAAAJc3BlYy11c2VyAAAAEAAAAANqb24AAAAFYWxpY2UAAAAAAAAAAP//////////AAAAIgAAAA1mb3JjZS1jb21tYW5kAAAADQAAAAkvYmluL3RydWUAAABwAAAAFXBlcm1pdC1YMTEtZm9yd2FyZGluZwAAAAAAAAAXcGVybWl0LWFnZW50LWZvcndhcmRpbmcAAAAAAAAAFnBlcm1pdC1wb3J0LWZvcndhcmRpbmcAAAAAAAAADnBlcm1pdC11c2VyLXJjAAAAAAAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIH2JR7sSPXocH71bq1ACd0NXLFVPdZNCLDc8si2nlrjnAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEAueNd1DPk3P2QrVgJ32VMn7Gq6z07qlzSkEnAuahBz30fqDCHEmbusWV4LUv5NrU199fFEmbYOq9jUt1Hy8SQK"))
+(def parts (fn (_ k) (def c (ssh-pubkey-cert k))
+  (list (ssh-pubkey-type k) (ssh-pubkey-label k) (ssh-pubkey-cert? k) (List take 8 c) (ssh-pubkey-base64 (List ref 8 c))
+        (ssh-pubkey-type (ssh-pubkey-plain k)))))
+(write (list (parts host) (ssh-pubkey-base64 (ssh-pubkey-plain host)) (List map first (List ref 7 (ssh-pubkey-cert user))) (List ref 3 (parts user))))
+```
+---
+    (("ssh-ed25519-cert-v01@openssh.com" "ED25519-CERT" #t (7 2 "spec-host" ("localhost" "*.example.com") 1767225600 1798761600 () ()) "AAAAC3NzaC1lZDI1NTE5AAAAIH2JR7sSPXocH71bq1ACd0NXLFVPdZNCLDc8si2nlrjn" "ssh-ed25519") "AAAAC3NzaC1lZDI1NTE5AAAAINsNjiDtBHfShprPJc6AMDbvDfEqQbFk16iLbk+iw5Av" ("permit-X11-forwarding" "permit-agent-forwarding" "permit-port-forwarding" "permit-user-rc") (9 1 "spec-user" ("jon" "alice") 0 9223372036854775807 (("force-command" . "/bin/true")) (("permit-X11-forwarding" . "") ("permit-agent-forwarding" . "") ("permit-port-forwarding" . "") ("permit-user-rc" . ""))))
+
+### a certificate whose CA signature does not check does not read
+
+One byte of the host certificate's key id changed: `spec-hosu`.
+
+```ssh
+(import ssh/pubkey ssh-pubkey-of-line)
+(write (ssh-pubkey-of-line "ssh-ed25519-cert-v01@openssh.com" "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAILXnyLx9W2zTvDlEiePb3qrzZOIXsIsTNC4E1yKkrcZNAAAAINsNjiDtBHfShprPJc6AMDbvDfEqQbFk16iLbk+iw5AvAAAAAAAAAAcAAAACAAAACXNwZWMtaG9zdQAAAB4AAAAJbG9jYWxob3N0AAAADSouZXhhbXBsZS5jb20AAAAAaVW5AAAAAABrNuyAAAAAAAAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACB9iUe7Ej16HB+9W6tQAndDVyxVT3WTQiw3PLItp5a45wAAAFMAAAALc3NoLWVkMjU1MTkAAABAMJa6Wt+cp0dyhz6uEb917LzCsGzbL9LNVp7vkdz94yW5JjRJi6NwsqnVDDfYi4JHht9ngo6k745LT5a0n/R3CA=="))
+```
+---
+    ()
+
+### what a certificate may stand for, and the reason it may not, in OpenSSH's words
+
+A host's principals are patterns and a user's are names; both are
+matched with case.
+
+```ssh
+(import ssh/pubkey ssh-pubkey-of-line ssh-cert-check)
+(def host (ssh-pubkey-of-line "ssh-ed25519-cert-v01@openssh.com" "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAILXnyLx9W2zTvDlEiePb3qrzZOIXsIsTNC4E1yKkrcZNAAAAINsNjiDtBHfShprPJc6AMDbvDfEqQbFk16iLbk+iw5AvAAAAAAAAAAcAAAACAAAACXNwZWMtaG9zdAAAAB4AAAAJbG9jYWxob3N0AAAADSouZXhhbXBsZS5jb20AAAAAaVW5AAAAAABrNuyAAAAAAAAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACB9iUe7Ej16HB+9W6tQAndDVyxVT3WTQiw3PLItp5a45wAAAFMAAAALc3NoLWVkMjU1MTkAAABAMJa6Wt+cp0dyhz6uEb917LzCsGzbL9LNVp7vkdz94yW5JjRJi6NwsqnVDDfYi4JHht9ngo6k745LT5a0n/R3CA=="))
+(def user (ssh-pubkey-of-line "ecdsa-sha2-nistp256-cert-v01@openssh.com" "AAAAKGVjZHNhLXNoYTItbmlzdHAyNTYtY2VydC12MDFAb3BlbnNzaC5jb20AAAAgUbNQAASc+4+lUw//1igpmedHySCTjM9grS/BDQRjxv8AAAAIbmlzdHAyNTYAAABBBGQeD5wv9VyPCd7WPa7Ap6CPzt3uzeTST8pyZouDPgumGAkAekI6oFz1VifuYQgPwxwrg0hRDqeqtMo9h7749rUAAAAAAAAACQAAAAEAAAAJc3BlYy11c2VyAAAAEAAAAANqb24AAAAFYWxpY2UAAAAAAAAAAP//////////AAAAIgAAAA1mb3JjZS1jb21tYW5kAAAADQAAAAkvYmluL3RydWUAAABwAAAAFXBlcm1pdC1YMTEtZm9yd2FyZGluZwAAAAAAAAAXcGVybWl0LWFnZW50LWZvcndhcmRpbmcAAAAAAAAAFnBlcm1pdC1wb3J0LWZvcndhcmRpbmcAAAAAAAAADnBlcm1pdC11c2VyLXJjAAAAAAAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIH2JR7sSPXocH71bq1ACd0NXLFVPdZNCLDc8si2nlrjnAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEAueNd1DPk3P2QrVgJ32VMn7Gq6z07qlzSkEnAuahBz30fqDCHEmbusWV4LUv5NrU199fFEmbYOq9jUt1Hy8SQK"))
+(write (list (ssh-cert-check host #t "localhost" 1780000000) (ssh-cert-check host #t "a.example.com" 1780000000)
+             (ssh-cert-check host #t "A.EXAMPLE.COM" 1780000000) (ssh-cert-check host #f "localhost" 1780000000)
+             (ssh-cert-check host #t "localhost" 1767225599) (ssh-cert-check host #t "localhost" 1798761600)
+             (ssh-cert-check user #f "jon" 1780000000) (ssh-cert-check user #f "j*" 1780000000) (ssh-cert-check user #t "jon" 1780000000)))
+```
+---
+    (() () "Certificate invalid: name is not a listed principal" "Certificate invalid: not a user certificate" "Certificate invalid: not yet valid" "Certificate invalid: expired" () "Certificate invalid: name is not a listed principal" "Certificate invalid: not a host certificate")

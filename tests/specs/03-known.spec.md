@@ -41,3 +41,23 @@ The 32 bytes are those of a key whose `.pub` line is
 ```
 ---
     (("ssh-ed25519" "AAAA") () () ())
+
+## certificate authorities
+
+### @cert-authority lines vouch for the hosts their patterns match, and a CA key is found by type and key
+
+```ssh
+(import ssh/known ssh-known-cas ssh-known-ca)
+(import ssh/pubkey ssh-pubkey-of-line)
+(def ca (ssh-pubkey-of-line "ssh-ed25519" "AAAAC3NzaC1lZDI1NTE5AAAAIH2JR7sSPXocH71bq1ACd0NXLFVPdZNCLDc8si2nlrjn"))
+(def other (ssh-pubkey-of-line "ssh-ed25519" "AAAAC3NzaC1lZDI1NTE5AAAAINsNjiDtBHfShprPJc6AMDbvDfEqQbFk16iLbk+iw5Av"))
+(def file (pair "kh" (Str8 join "\n" (list "# a comment"
+  "@cert-authority *.example.com,!bad.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH2JR7sSPXocH71bq1ACd0NXLFVPdZNCLDc8si2nlrjn"
+  "h.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINsNjiDtBHfShprPJc6AMDbvDfEqQbFk16iLbk+iw5Av"
+  "@revoked * ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINsNjiDtBHfShprPJc6AMDbvDfEqQbFk16iLbk+iw5Av"))))
+(write (list (List map (fn (_ e) (List drop 2 e)) (ssh-known-cas (list file) "H.Example.Com"))
+             (ssh-known-cas (list file) "bad.example.com") (ssh-known-cas (list file) "[h.example.com]:2222")
+             (ssh-known-ca (list file) "h.example.com" ca) (ssh-known-ca (list file) "h.example.com" other)))
+```
+---
+    ((("kh" 2)) () () ("kh" 2) ())

@@ -143,7 +143,9 @@ nistp521), for host keys and user keys, at either end.
   file), with `Include`; `-h` adds a HostKey, `-p` a Port in place of the
   file's.  Served keywords: Port, ListenAddress, HostKey (Ed25519, RSA
   or ECDSA, one of each type, OpenSSH's or Dropbear's file; one under a
-  passphrase is refused, as OpenSSH's sshd refuses it), PidFile,
+  passphrase is refused, as OpenSSH's sshd refuses it), HostCertificate
+  (each beside the host key it certifies, offered under its
+  -cert-v01@openssh.com algorithms), PidFile,
   AuthorizedKeysFile, TrustedUserCAKeys (a user certificate its CA
   signed lets its user in when a principal is the user's name, as
   OpenSSH's sshd checks it, its force-command, source-address and
@@ -185,7 +187,12 @@ nistp521), for host keys and user keys, at either end.
   the old, `-N` the new, asked at the terminal when not given), which
   turns a Dropbear key into one; `-A` makes the RSA, ECDSA and Ed25519
   host keys a server reads by default; `-F` and `-R` find and remove a
-  host in known_hosts.
+  host in known_hosts; `-s CA_KEY` certifies each public key named, as
+  OpenSSH's ssh-keygen does, writing FILE-cert.pub: a user certificate,
+  or a host one under `-h`, with `-I`'s key id, `-n`'s principals, `-V`'s
+  validity (`from:to` or `+span`, each side relative, absolute in the
+  local zone or UTC, `always` or `forever`), `-z`'s serial (`+N` counting
+  up) and `-O`'s options, refusals in its words.
 - `scp`: files to and from a host, over SFTP by default, as OpenSSH's
   scp (`-s`), or in the original protocol (`-O`).  As the client it
   spawns the ssh program (`-S`, default `ssh`) with OpenSSH's options and
@@ -226,7 +233,8 @@ nistp521), for host keys and user keys, at either end.
   their lifetime, `-l` and `-L` the agent's keys, `-d` and `-D` removal,
   `-x` and `-X` the lock, `-q` quiet.  OpenSSH's agent and ssh-add work
   with either.
-- `-V` on each, and `--help` from its option declaration.
+- `-V` on each but ssh-keygen, whose `-V` is a certificate's validity
+  as OpenSSH's is, and `--help` from its option declaration.
 
 The oracles in `tests/oracle/` are the live tests: `client.sh` drives
 the client against a built Dropbear, `server.sh` drives the server with
@@ -271,7 +279,7 @@ container or x-os; where a connection has to be relied on, use OpenSSH.
   StrictHostKeyChecking says, and a changed key is always refused.
   A certificate's CA signature is checked as it is read.
 - **Random bytes** are read from `/dev/urandom`.
-- **Not served:** host certificates at the server,
+- **Not served:**
   AuthorizedPrincipalsFile and AuthorizedPrincipalsCommand, certificates held by
   x-ssh's ssh-agent, @revoked lines, security-key (`sk-`) key types,
   hostbased and GSSAPI authentication, keyboard-interactive at the

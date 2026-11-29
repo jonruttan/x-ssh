@@ -46,14 +46,14 @@
 (import x/sys/syslog)
 (import ssh/keygen ssh-key-fingerprint ssh-blob-fingerprint)
 (import ssh/pubkey ssh-pubkey-of ssh-pubkey-type ssh-pubkey-label ssh-pubkey-blob ssh-pubkey-algorithms ssh-pubkey-verify?
-  ssh-pubkey-base64 ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-cert-check
+  ssh-pubkey-base64 ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-cert-check ssh-pubkey-of-line
   ssh-identity-pubkey)
 (import x/sys/pty)
 (import ssh/sftp ssh-sftp-main ssh-sftp-options)
 (import ssh/config ssh-config-read ssh-config-options ssh-config-first ssh-config-all ssh-config-faults
   ssh-config-time ssh-config-patterns? ssh-config-sshd-keywords
   ssh-config-line ssh-config-bad ssh-config-arg ssh-config-one ssh-config-choice ssh-config-yes? ssh-config-int-or-nil
-  ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-algorithms)
+  ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-algorithms ssh-config-cidrs ssh-config-cidrs-take?)
 (import ssh/sys ssh-sys-me)
 
 (import x/core/doors obj-ref obj-set! str-byte-ref char->int str-byte-len str-make ffi-dlopen ffi-dlsym ptr-call)
@@ -211,6 +211,7 @@
               (List flat-map (fn (_ a) (if (null? (rest a)) (List map (fn (_ p) (pair (first a) p)) ports*) (list a))) listens)))
           (pair (lit hostkeys) (if (null? keys) (list "/etc/ssh/ssh_host_rsa_key" "/etc/ssh/ssh_host_ecdsa_key" "/etc/ssh/ssh_host_ed25519_key") keys))
           (pair (lit hostkeys-given) (not (null? keys)))
+          (pair (lit hostcerts) (List flat-map (fn (_ a) a) (ssh-config-all lines "hostcertificate")))
           (pair (lit pidfile) ((fn (_ p) (if (str=? (Str8 downcase p) "none") () p)) (ssh-config-one lines "pidfile" "/var/run/sshd.pid")))
           (pair (lit authorized) (if (null? akf) (list ".ssh/authorized_keys" ".ssh/authorized_keys2")
                                    (if (if (= (List length akf) 1) (str=? (Str8 downcase (first akf)) "none") #f) () akf)))
@@ -221,7 +222,10 @@
           ; delayed is yes's old name: either compresses once a user is in
           (pair (lit compression) (not (str=? (ssh-config-choice lines "compression" (list "yes" "delayed" "no") "yes") "no")))
           (pair (lit hostkey-algs) (ssh-config-algorithms lines "hostkeyalgorithms"
-                                     (list "ssh-ed25519" "ecdsa-sha2-nistp256" "ecdsa-sha2-nistp384" "ecdsa-sha2-nistp521" "rsa-sha2-512" "rsa-sha2-256")))
+                                     (list "ssh-ed25519-cert-v01@openssh.com" "ecdsa-sha2-nistp256-cert-v01@openssh.com"
+                                           "ecdsa-sha2-nistp384-cert-v01@openssh.com" "ecdsa-sha2-nistp521-cert-v01@openssh.com"
+                                           "rsa-sha2-512-cert-v01@openssh.com" "rsa-sha2-256-cert-v01@openssh.com"
+                                           "ssh-ed25519" "ecdsa-sha2-nistp256" "ecdsa-sha2-nistp384" "ecdsa-sha2-nistp521" "rsa-sha2-512" "rsa-sha2-256")))
           (pair (lit pubkey-algs) (ssh-config-algorithms lines "pubkeyacceptedalgorithms"
                                     (list "ssh-ed25519-cert-v01@openssh.com" "ecdsa-sha2-nistp256-cert-v01@openssh.com"
                                           "ecdsa-sha2-nistp384-cert-v01@openssh.com" "ecdsa-sha2-nistp521-cert-v01@openssh.com"
@@ -254,6 +258,7 @@
           (List map (fn (_ p) (Str8 append "port " (%num p))) (%get s (lit ports)))
           (List map (fn (_ a) (Str8 append "listenaddress " (if (null? (first a)) "0.0.0.0" (first a)) ":" (%num (rest a)))) (%get s (lit listen)))
           (List map (fn (_ k) (Str8 append "hostkey " k)) (%get s (lit hostkeys)))
+          (List map (fn (_ k) (Str8 append "hostcertificate " k)) (%get s (lit hostcerts)))
           (list (Str8 append "pidfile " (if (null? (%get s (lit pidfile))) "none" (%get s (lit pidfile))))
                 (Str8 append "authorizedkeysfile " (if (null? (%get s (lit authorized))) "none" (Str8 join " " (%get s (lit authorized)))))
                 (Str8 append "passwordauthentication " (yn (%get s (lit password))))
@@ -336,44 +341,6 @@
       (List any? (fn (_ line) ((fn (_ ws) (if (< (List length ws) 2) #f (if (str=? (first ws) type) (str=? (List ref 1 ws) b64) #f))) (%words line)))
         (Str8 split "\n" text)))))
 
-; An IPv4 address as a number, or () when it is not one.
-(def %ipv4
-  (fn (_ a)
-    (def ns (List map ssh-config-int-or-nil (Str8 split "." a)))
-    (if (if (= (List length ns) 4) (List all? (fn (_ n) (if (null? n) #f (<= n 255))) ns) #f)
-      (List fold (fn (_ acc n) (+ (* acc 256) n)) 0 ns)
-      ())))
-
-; A source-address list, ADDRESS or ADDRESS/BITS entries split by commas,
-; as ((NUMBER . BITS) ...); #f when an entry does not read, as
-; addr_match_cidr_list refuses it, host bits set past BITS among them.
-; An IPv6 entry reads as (() . BITS) and takes no address, IPv6 not being
-; served.
-(def %cidrs
-  (fn (_ text)
-    (def one
-      (fn (_ e)
-        (def at (Str8 index-of "/" e))
-        (def a (if (null? at) e (Str8 sub 0 at e)))
-        (def v6 (not (null? (Str8 index-of ":" a))))
-        (def bits (if (null? at) (if v6 128 32) (ssh-config-int-or-nil (Str8 sub (+ at 1) (- (Str8 length e) at 1) e))))
-        (def n (if v6 () (%ipv4 a)))
-        (match
-          ((null? bits) #f)
-          (v6 (if (<= bits 128) (pair () bits) #f))
-          ((if (null? n) #t (> bits 32)) #f)
-          ((not (= (<< (>> n (- 32 bits)) (- 32 bits)) n)) #f)
-          (#t (pair n bits)))))
-    (def es (List map one (Str8 split "," text)))
-    (if (List any? (fn (_ e) (not e)) es) #f es)))
-
-; Whether an address is among a source-address list's.
-(def %cidrs-take?
-  (fn (_ cidrs ip)
-    (def n (%ipv4 ip))
-    (if (null? n) #f
-      (List any? (fn (_ c) (if (null? (first c)) #f ((fn (_ k) (= (>> n k) (>> (first c) k))) (- 32 (rest c))))) cidrs))))
-
 ; A certificate's options as OpenSSH's sshd reads them: (FORCE SOURCE PTY
 ; PORT AGENT), SOURCE the source-address list or (); or, when one is
 ; refused, logged, the reason the certificate is.
@@ -385,7 +352,7 @@
     (def bad (List find (fn (_ p) (not (List any? (fn (_ k) (str=? k (first p))) (list "force-command" "source-address" "verify-required")))) crit))
     (def force (named "force-command"))
     (def source (named "source-address"))
-    (def cidrs (if (null? source) () (%cidrs (rest (first source)))))
+    (def cidrs (if (null? source) () (ssh-config-cidrs (rest (first source)))))
     (def has (fn (_ k) (List any? (fn (_ p) (str=? (first p) k)) exts)))
     (def refused (fn (_ m) (%log-at "error" m) "Invalid certificate options"))
     (List for-each
@@ -422,7 +389,7 @@
             (def o (if (null? why) (%cert-options c) why))
             (match
               ((str? o) (refuse o))
-              ((if (null? (List ref 1 o)) #f (not (%cidrs-take? (List ref 1 o) ip)))
+              ((if (null? (List ref 1 o)) #f (not (ssh-config-cidrs-take? (List ref 1 o) ip)))
                 (do (%log (Str8 append "cert: Authentication tried for " user " with valid certificate but not from a permitted source address (" ip ")."))
                     (refuse "Refused by certificate options")))
               (#t
@@ -1240,6 +1207,28 @@
           (List append acc (list id))))
       () (%get s (lit hostkeys)))))
 
+; The HostCertificate files read, each beside the host key it certifies,
+; as identities with the certificate in place of the key; one that does
+; not read, is not a certificate or certifies no host key is logged and
+; passed over, as OpenSSH's sshd passes it.
+(def %host-certs
+  (fn (_ s ids)
+    (List flat-map
+      (fn (_ path)
+        (def text (guard (e ()) (File read-all path)))
+        (def ws (if (null? text) () (%words (first (Str8 split "\n" text)))))
+        (def key (if (< (List length ws) 2) () (ssh-pubkey-of-line (first ws) (List ref 1 ws))))
+        (def plain (if (null? key) () (ssh-pubkey-base64 (ssh-pubkey-plain key))))
+        (def id (if (null? key) () (List find (fn (_ i) (str=? (ssh-pubkey-base64 (ssh-identity-pubkey i)) plain)) ids)))
+        (def refused (fn (_ m) (%log-at "error" m) ()))
+        (match
+          ((null? text) (refused (Str8 append "Could not load host certificate \"" path "\": No such file or directory")))
+          ((null? key) (refused (Str8 append "Could not load host certificate \"" path "\": invalid format")))
+          ((not (ssh-pubkey-cert? key)) (refused (Str8 append "Certificate file is not a certificate: " path)))
+          ((null? id) (refused (Str8 append "No matching private key for certificate: " path)))
+          (#t (list (pair key (rest id))))))
+      (%get s (lit hostcerts)))))
+
 
 ; The connection's process made the user's once a root server has let
 ; them in, as sshd's session is: the groups initgroups(3) gives, the
@@ -1363,7 +1352,7 @@
             ; OpenSSH's sshd loads them: what does not load is said on
             ; standard error, or -E's file
             (obj-set! %log-to 1 #f)
-            (def key (%host-keys s))
+            (def key ((fn (_ ks) (if (null? ks) () (List append ks (%host-certs s ks)))) (%host-keys s)))
             (obj-set! %log-to 1 (not (if stderr #t (not (null? logfile)))))
             (match
               ((List ref 5 mode) (do (File write 1 (%print s) (str-byte-len (%print s))) 0))

@@ -41,7 +41,8 @@
 (import x/codec/ed25519)
 (import x/codec/rsa)
 (import x/codec/ecdsa)
-(import ssh/bytes ssh-in ssh-in-left ssh-in-buf ssh-in-at ssh-get-uint32 ssh-get-text ssh-get-string ssh-get-bytes ssh-copy ssh-out ssh-put-text ssh-put-string ssh-put-mpint ssh-out-run)
+(import ssh/bytes ssh-in ssh-in-left ssh-in-buf ssh-in-at ssh-get-uint32 ssh-get-text ssh-get-string ssh-get-bytes ssh-copy ssh-out ssh-put-text ssh-put-string ssh-put-mpint ssh-out-run
+  ssh-put-uint32 ssh-put-uint64 ssh-put-bytes)
 
 (import x/core/doors str-byte-ref char->int)
 (def %byte (fn (_ s i) (char->int (str-byte-ref s i))))
@@ -176,6 +177,52 @@
             (#t (do (ssh-put-text out (List ref 2 key)) (put (List ref 3 key)))))
           (def r (ssh-out-run out))
           (ssh-pubkey-of (first r) 0 (rest r))))))
+
+; A certificate of a plain key, signed by a CA's identity (PROTOCOL.certkeys):
+; SERIAL, KIND 1 user or 2 host, ID, PRINCIPALS a list of names, AFTER and
+; BEFORE unix seconds -- BEFORE -1, every bit set, for forever -- CRITICAL
+; and EXTENSIONS ((NAME . VALUE) ...) in the order written, VALUE () for a
+; flag, and NONCE 32 bytes.  The CA signs with the first algorithm its key
+; verifies, rsa-sha2-512 for RSA, as OpenSSH's ssh-keygen signs.  Answers
+; the certificate, read back as any is, its signature checked.
+(def ssh-pubkey-certify
+  (fn (_ key ca serial kind id principals after before critical extensions nonce)
+    (def b (ssh-pubkey-blob key))
+    (def in (ssh-in (first b) (List ref 1 b) (List ref 2 b)))
+    (def type (ssh-get-text in))
+    (def at (ssh-in-at in))
+    (def end (+ (List ref 1 b) (List ref 2 b)))
+    (def out (ssh-out))
+    (def packed
+      (fn (_ put items)
+        (def o (ssh-out))
+        (List for-each (fn (_ x) (put o x)) items)
+        ((fn (_ r) (ssh-put-string out (first r) 0 (rest r))) (ssh-out-run o))))
+    (def option
+      (fn (_ o p)
+        (ssh-put-text o (first p))
+        (if (null? (rest p)) (ssh-put-string o "" 0 0)
+          ((fn (_ v) (ssh-put-text v (rest p)) ((fn (_ r) (ssh-put-string o (first r) 0 (rest r))) (ssh-out-run v))) (ssh-out)))))
+    (ssh-put-text out (first (List find (fn (_ e) (str=? (rest e) type)) %cert-types)))
+    (ssh-put-string out nonce 0 32)
+    (ssh-put-bytes out (first b) at (- end at))
+    (ssh-put-uint64 out serial)
+    (ssh-put-uint32 out kind)
+    (ssh-put-text out id)
+    (packed ssh-put-text principals)
+    (ssh-put-uint64 out after)
+    (ssh-put-uint64 out before)
+    (packed option critical)
+    (packed option extensions)
+    (ssh-put-string out "" 0 0)
+    (def cb (ssh-pubkey-blob (ssh-identity-pubkey ca)))
+    (ssh-put-string out (first cb) (List ref 1 cb) (List ref 2 cb))
+    (def body (ssh-out-run out))
+    (def sig (ssh-identity-sign ca (list (first body) 0 (rest body)) (first (ssh-pubkey-algorithms (ssh-identity-pubkey ca)))))
+    (def whole (ssh-out))
+    (ssh-put-bytes whole (first body) 0 (rest body))
+    (ssh-put-string whole (first sig) (List ref 1 sig) (List ref 2 sig))
+    ((fn (_ w) (ssh-pubkey-of (first w) 0 (rest w))) (ssh-out-run whole))))
 
 ; Whether a certificate may stand for name now: of the type wanted (host
 ; or user), within its times, naming principals and name among them --
@@ -367,4 +414,4 @@
 
 (provide ssh/pubkey ssh-pubkey-of ssh-pubkey-of-line ssh-pubkey-blob ssh-pubkey-type ssh-pubkey-label ssh-pubkey-bits
   ssh-pubkey-algorithms ssh-pubkey-verify? ssh-pubkey-base64 ssh-identity-pubkey ssh-identity-comment ssh-identity-sign
-  ssh-ecdsa-curve ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-cert-check ssh-wild?)
+  ssh-ecdsa-curve ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-pubkey-certify ssh-cert-check ssh-wild?)

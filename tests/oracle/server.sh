@@ -53,7 +53,13 @@
 #             certificate, another principal, expired, not yet valid,
 #             force-command, no-pty, source-address taken and refused, a
 #             critical option not served, an unknown extension, another CA,
-#             no-port-forwarding; output, status and log lines compared
+#             no-port-forwarding; output, status and log lines compared;
+#             both serving a HostCertificate, taken by OpenSSH's client and
+#             x-ssh's from known_hosts's @cert-authority alone, and one for
+#             another key refused by -t as OpenSSH's sshd refuses it;
+#             ssh-keygen -s beside OpenSSH's, what each says and what
+#             OpenSSH's -L reads of each certificate compared, and an x-ssh
+#             certificate let into OpenSSH's sshd
 #   test      -t passes a sound configuration and refuses AllowUsers
 #   sealed    a host key under a passphrase refused as OpenSSH's sshd refuses
 #             it (sshd -t, beside the system's /usr/sbin/sshd)
@@ -493,6 +499,9 @@ fi
 # each case run by OpenSSH's client against both, the output, the status
 # and the log's certificate lines compared
 ssh-keygen -q -t ed25519 -N '' -f "$fx/certhost"
+# the host key certified by a host CA, served by both
+ssh-keygen -q -t ed25519 -N '' -C host-ca -f "$fx/hca"
+ssh-keygen -q -s "$fx/hca" -h -I certhost -n 127.0.0.1 "$fx/certhost.pub"
 ssh-keygen -q -t ed25519 -N '' -C user-ca -f "$fx/uca"
 ssh-keygen -q -t ed25519 -N '' -C other-ca -f "$fx/oca"
 printf '#!/bin/sh\necho "forced: $SSH_ORIGINAL_COMMAND"\n' > "$fx/forced"
@@ -524,10 +533,10 @@ CASES
 xport=$((port + 40))
 cport=$((port + 41))
 "$X" -l ssh -- sshd -D -e -f /dev/null -h "$fx/certhost" -p "$xport" -o ListenAddress=127.0.0.1 -o PidFile=none \
-	-o AuthorizedKeysFile=none -o PasswordAuthentication=no -o TrustedUserCAKeys="$fx/uca.pub" -o LogLevel=VERBOSE > "$fx/xcert.log" 2>&1 &
+	-o AuthorizedKeysFile=none -o PasswordAuthentication=no -o TrustedUserCAKeys="$fx/uca.pub" -o HostCertificate="$fx/certhost-cert.pub" -o LogLevel=VERBOSE > "$fx/xcert.log" 2>&1 &
 xcertpid=$!
-printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s/certhost\nTrustedUserCAKeys %s/uca.pub\nAuthorizedKeysFile none\nPidFile none\nUsePAM no\nStrictModes no\nPerSourcePenalties no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel VERBOSE\n' \
-	"$cport" "$fx" "$fx" > "$fx/ocert_config"
+printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s/certhost\nHostCertificate %s/certhost-cert.pub\nTrustedUserCAKeys %s/uca.pub\nAuthorizedKeysFile none\nPidFile none\nUsePAM no\nStrictModes no\nPerSourcePenalties no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel VERBOSE\n' \
+	"$cport" "$fx" "$fx" "$fx" > "$fx/ocert_config"
 /usr/sbin/sshd -D -e -f "$fx/ocert_config" > "$fx/ocert.log" 2>&1 &
 ocertpid=$!
 started "$fx/xcert.log" "$xport"
@@ -563,6 +572,95 @@ while IFS='|' read -r name ca opts args; do
 done <<CASES
 $certcases
 CASES
+# host certificates: known_hosts trusting only the host CA, checked
+# strictly, OpenSSH's client against both servers, and x-ssh's against
+# its own
+printf '@cert-authority [127.0.0.1]:%s,[127.0.0.1]:%s %s\n' "$xport" "$cport" "$(cat "$fx/hca.pub")" > "$fx/hca_known"
+i=1
+for p in "$xport" "$cport"; do
+	ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$fx/hca_known" -o LogLevel=ERROR \
+		-o IdentitiesOnly=yes -o IdentityAgent=none -i "$fx/uc/c$i" -p "$p" -l "$user" 127.0.0.1 'echo in' < /dev/null > "$fx/cert.out" 2>&1
+	s=$?
+	printf '%s status %s\n' "$(tr -d '\r' < "$fx/cert.out")" $s > "$fx/host.$p"
+done
+HOME="$fx/home" "$X" -l ssh -- ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$fx/hca_known" \
+	-o IdentitiesOnly=yes -o IdentityAgent=none -i "$fx/uc/c1" -p "$xport" -l "$user" 127.0.0.1 'echo in' < /dev/null > "$fx/cert.out" 2>&1
+xs=$?
+if [ "$(cat "$fx/host.$xport")" = "in status 0" ] && cmp -s "$fx/host.$xport" "$fx/host.$cport" \
+	&& [ "$(cat "$fx/cert.out")" = in ] && [ $xs = 0 ]; then
+	echo "ok: certificates -- HostCertificate: OpenSSH's client and x-ssh's take the host by its CA alone"
+else
+	cat "$fx/host.$xport" "$fx/host.$cport" "$fx/cert.out" > "$fx/client.err"
+	fail "certificates: HostCertificate"
+fi
+# a HostCertificate for another key, refused by -t as OpenSSH's sshd refuses it
+"$X" -l ssh -- sshd -t -f /dev/null -h "$fx/certhost" -o HostCertificate="$fx/uc/c1-cert.pub" > "$fx/hc.ours" 2>&1; s=$?
+ours="$(tr -d '\r' < "$fx/hc.ours") status $s"
+/usr/sbin/sshd -t -f /dev/null -h "$fx/certhost" -o HostCertificate="$fx/uc/c1-cert.pub" > "$fx/hc.theirs" 2>&1; s=$?
+theirs="$(tr -d '\r' < "$fx/hc.theirs") status $s"
+if [ "$ours" = "$theirs" ]; then
+	echo "ok: certificates -- a HostCertificate for another key: $ours"
+else
+	fail "certificates: a HostCertificate for another key: x-ssh '$ours', OpenSSH '$theirs'"
+fi
+
+# ssh-keygen -s: x-ssh's and OpenSSH's sign the same keys with the same
+# arguments, under one time zone: what each says, its status, and what
+# OpenSSH's ssh-keygen -L reads of each certificate, compared; then a
+# certificate x-ssh made lets its user into OpenSSH's sshd
+ssh-keygen -q -t rsa -b 2048 -N '' -C rsa-ca -f "$fx/rca"
+ssh-keygen -q -t ecdsa -N '' -C ecdsa-user -f "$fx/kgk"
+ssh-keygen -q -t ed25519 -N '' -C second -f "$fx/kgl"
+# NAME|the CA|ssh-keygen's arguments before the keys|the keys
+kgcases="user|uca|-I id -n jon,alice|k.pub
+options|uca|-I opts -n jon -z 7 -O clear -O permit-pty -O force-command=/bin/true -O source-address=127.0.0.0/8 -O extension:z@example.com=1 -O verify-required|k.pub
+host|uca|-h -I hosts -n host.example.com,*.example.com -V 20260101:20270101 -z +3|k.pub l.pub
+times|uca|-I times -n jon -V always:20300101123000|k.pub
+utc|uca|-I utc -n jon -V 20260101Z:forever|k.pub
+RSA CA|rca|-I rsa -n jon|k.pub
+no principals|uca|-I none|k.pub
+bad option|uca|-I bad -n jon -O bogus|k.pub
+bad validity|uca|-I bad -n jon -V 20261301:forever|k.pub
+no key id|uca|-n jon|k.pub"
+i=0
+while IFS='|' read -r name ca args keys; do
+	i=$((i + 1))
+	for who in x o; do
+		d="$fx/kg/$who$i"
+		mkdir -p "$d"
+		cp "$fx/kgk.pub" "$d/k.pub"; cp "$fx/kgl.pub" "$d/l.pub"
+		if [ $who = x ]; then kg="$X -l ssh -- ssh-keygen"; else kg=ssh-keygen; fi
+		# shellcheck disable=SC2086
+		(cd "$d" && TZ=America/Toronto $kg -s "$fx/$ca" $args $keys) < /dev/null > "$d.said" 2>&1
+		echo "status $?" >> "$d.said"
+		for c in "$d"/*-cert.pub; do
+			[ -f "$c" ] || continue
+			(cd "$d" && TZ=America/Toronto ssh-keygen -L -f "${c##*/}") >> "$d.said" 2>&1
+			cut -d' ' -f3- "$c" >> "$d.said"
+		done
+	done
+	xo=$(tr -d '\r' < "$fx/kg/x$i.said" | sed "s|$fx/kg/x$i|D|g")
+	oo=$(tr -d '\r' < "$fx/kg/o$i.said" | sed "s|$fx/kg/o$i|D|g")
+	if [ "$xo" = "$oo" ]; then
+		echo "ok: certificates -- ssh-keygen -s, $name: $(printf '%s' "$xo" | head -1)"
+	else
+		printf 'x-ssh:\n%s\nOpenSSH:\n%s\n' "$xo" "$oo" > "$fx/client.err"
+		fail "certificates: ssh-keygen -s, $name"
+	fi
+done <<CASES
+$kgcases
+CASES
+# x-ssh's certificate for an Ed25519 user key, into OpenSSH's sshd
+ssh-keygen -q -t ed25519 -N '' -C made -f "$fx/made"
+"$X" -l ssh -- ssh-keygen -q -s "$fx/uca" -I made -n "$user" "$fx/made.pub" > "$fx/client.err" 2>&1
+ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+	-o IdentitiesOnly=yes -o IdentityAgent=none -i "$fx/made" -p "$cport" -l "$user" 127.0.0.1 'echo in' < /dev/null > "$fx/cert.out" 2>> "$fx/client.err"
+if [ "$(cat "$fx/cert.out")" = in ] && grep -q "Accepted publickey for $user .* ID made (serial 0) CA ED25519" "$fx/ocert.log"; then
+	echo "ok: certificates -- a certificate x-ssh's ssh-keygen made lets its user into OpenSSH's sshd"
+else
+	tail -5 "$fx/ocert.log" >> "$fx/client.err"
+	fail "certificates: x-ssh's certificate into OpenSSH's sshd"
+fi
 kill_tree $xcertpid
 kill $ocertpid 2>/dev/null
 

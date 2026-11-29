@@ -35,7 +35,7 @@ trustedusercakeys none
 ciphers chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com
 macs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512
 compression yes
-hostkeyalgorithms ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+hostkeyalgorithms ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
 permitemptypasswords no
 permitrootlogin prohibit-password
 allowtcpforwarding yes
@@ -111,10 +111,9 @@ An entry with host bits set past its length does not read, as OpenSSH's
 addr_match_cidr_list has it; an IPv6 entry reads and takes no address.
 
 ```ssh
-(def %m (module ssh/server))
-(def %cidrs (eval (lit %cidrs) %m))
-(write (list (List map %cidrs (list "127.0.0.0/8,10.1.2.3" "10.1.2.3/8" "::1/128" "300.1.1.1" "" "1.2.3.4/33"))
-  (List map (fn (_ ip) ((eval (lit %cidrs-take?) %m) (%cidrs "127.0.0.0/8,10.1.2.3,::1") ip)) (list "127.0.0.1" "10.1.2.3" "10.1.2.4" "128.0.0.1"))))
+(import ssh/config ssh-config-cidrs ssh-config-cidrs-take?)
+(write (list (List map ssh-config-cidrs (list "127.0.0.0/8,10.1.2.3" "10.1.2.3/8" "::1/128" "300.1.1.1" "" "1.2.3.4/33"))
+  (List map (fn (_ ip) (ssh-config-cidrs-take? (ssh-config-cidrs "127.0.0.0/8,10.1.2.3,::1") ip)) (list "127.0.0.1" "10.1.2.3" "10.1.2.4" "128.0.0.1"))))
 ```
 ---
     ((((2130706432 . 8) (167838211 . 32)) #f ((() . 128)) #f #f #f) (#t #t #f #f))

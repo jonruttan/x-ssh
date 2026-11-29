@@ -50,7 +50,7 @@
   ssh-in ssh-in-left ssh-in-buf ssh-get-byte ssh-get-bool ssh-get-uint32 ssh-get-string ssh-get-bytes ssh-get-text ssh-get-names
   ssh-copy ssh-join ssh-same-bytes?)
 (import ssh/pubkey ssh-pubkey-of ssh-pubkey-verify? ssh-pubkey-type ssh-pubkey-base64 ssh-pubkey-blob ssh-pubkey-algorithms
-  ssh-identity-pubkey ssh-identity-sign)
+  ssh-identity-pubkey ssh-identity-sign ssh-pubkey-cert?)
 
 (import x/core/doors obj-ref obj-set! str-byte-ref char->int str-make str->ptr ptr-set! int/)
 
@@ -921,24 +921,34 @@
     (ssh-trace c "keys in place")
     c))
 
+; The algorithms a host key is offered under: a certificate's its plain
+; ones with -cert-v01@openssh.com after them.
+(def %host-algs
+  (fn (_ id)
+    (def k (ssh-identity-pubkey id))
+    ((fn (_ as) (if (ssh-pubkey-cert? k) (List map (fn (_ a) (Str8 append a "-cert-v01@openssh.com")) as) as))
+     (ssh-pubkey-algorithms k))))
+
 ; The exchange as the server runs it: KEXINIT both ways, the client's
 ; ephemeral key in, ours out with our host key and our signature of the
 ; exchange hash, NEWKEYS both ways, and the keys in place -- ours to send
 ; the server-to-client key, as the client's is the other.  ids are the
-; host keys, as ssh/pubkey's identities: their algorithms that allowed
+; host keys, as ssh/pubkey's identities -- a host certificate's offered
+; under its -cert-v01@openssh.com algorithms, signed under the plain
+; ones (PROTOCOL.certkeys) -- their algorithms that allowed
 ; names are offered, in
 ; order, and the one agreed signs.
 (def ssh-kex-server!
   (fn (_ c ids allowed)
     (def offered (List filter (fn (_ a) (List any? (fn (_ x) (str=? x a)) allowed))
-                   (List flat-map (fn (_ id) (ssh-pubkey-algorithms (ssh-identity-pubkey id))) ids)))
+                   (List flat-map %host-algs ids)))
     (def is (%kexinit c offered ()))
     (ssh-send-packet! c (first is) (rest is))
     (def ic (ssh-expect! c ssh-msg-kexinit "KEXINIT"))
     (def agreed (%read-kexinit c ic #t offered))
     (%agreed-compression! c (List ref 3 agreed) #t)
     (def alg (List ref 1 (List ref 1 agreed)))
-    (def id (List find (fn (_ i) (List any? (fn (_ a) (str=? a alg)) (ssh-pubkey-algorithms (ssh-identity-pubkey i)))) ids))
+    (def id (List find (fn (_ i) (List any? (fn (_ a) (str=? a alg)) (%host-algs i))) ids))
     (def blob (ssh-pubkey-blob (ssh-identity-pubkey id)))
     ; a client that guessed another exchange sent its packet already
     (when (first agreed) (ssh-next-packet! c))
@@ -963,7 +973,7 @@
     (ssh-put-string hin qs 0 32)
     (ssh-put-mpint hin shared 0 32)
     (def h (%sha256-out hin))
-    (def sigr ((fn (_ s) (pair (ssh-copy (first s) (List ref 1 s) (List ref 2 s)) (List ref 2 s))) (ssh-identity-sign id (list h 0 32) alg)))
+    (def sigr ((fn (_ s) (pair (ssh-copy (first s) (List ref 1 s) (List ref 2 s)) (List ref 2 s))) (ssh-identity-sign id (list h 0 32) (%sig-alg alg))))
     (def reply (ssh-out))
     (ssh-put-byte reply ssh-msg-kex-ecdh-reply)
     (ssh-put-string reply (first ksr) 0 (rest ksr))

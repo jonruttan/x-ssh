@@ -118,6 +118,32 @@ addr_match_cidr_list has it; an IPv6 entry reads and takes no address.
 ---
     ((((2130706432 . 8) (167838211 . 32)) #f ((() . 128)) #f #f #f) (#t #t #f #f))
 
+### authorized_keys options: (FORCE FROM PRINCIPALS CA PTY PORT AGENT), or the reason they do not read
+
+Names read in any case; restrict turns off what pty and the rest may
+turn back on; environment reads and is passed over; an option not
+served lets no one in.
+
+```ssh
+(def %ko (eval (lit %key-options) (module ssh/server)))
+(write (List map %ko
+  (list "command=\"echo \\\"hi\\\"\",no-pty" "restrict,pty" "NO-AGENT-FORWARDING,from=\"10.0.0.0/8,!10.1.2.3\""
+        "cert-authority,principals=\"a,b\"" "environment=\"A=b\"" "environment=\"=b\"" "permitopen=\"h:1\""
+        "bogus" "pty," "command=\"a\",command=\"b\"" "command=x" "command=\"x")))
+```
+---
+    (("echo \"hi\"" () () #f #f #t #t) (() () () #f #t #f #f) (() "10.0.0.0/8,!10.1.2.3" () #f #t #t #f) (() () "a,b" #t #t #t #t) (() () () #f #t #t #t) "invalid environment string" "\"permitopen\" is not served" "unknown key option" "unexpected end-of-options" "multiple \"command\" clauses" "missing start quote" "missing end quote")
+
+### from=: addresses, CIDR blocks and patterns, ! refusing; () when an entry does not read
+
+```ssh
+(def %fo (eval (lit %from-ok?) (module ssh/server)))
+(write (list (List map (fn (_ ip) (%fo "10.0.0.0/8,!10.1.2.3" ip)) (list "10.9.9.9" "10.1.2.3" "11.0.0.1"))
+             (List map (fn (_ p) (%fo p "127.0.0.1")) (list "127.0.0.*" "!127.*,*" "127.0.0.1/33" "1?7.0.0.1" "" "127.0.0.2"))))
+```
+---
+    ((#t #f #f) (#t #f () #t () #f))
+
 ## passwords
 
 ### crypt(3) of a password against a stored hash: DES, $1$, $5$, $6$; a locked or unknown one is ()

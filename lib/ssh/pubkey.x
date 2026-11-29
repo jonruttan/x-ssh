@@ -227,7 +227,8 @@
 ; Whether a certificate may stand for name now: of the type wanted (host
 ; or user), within its times, naming principals and name among them --
 ; as a pattern for a host, exactly for a user -- and for a host no
-; critical options.  () when it may, else the reason in OpenSSH's words.
+; critical options; a user certificate with name () for any principal.
+; () when it may, else the reason in OpenSSH's words.
 (def ssh-cert-check
   (fn (_ key host? name now)
     (def c (ssh-pubkey-cert key))
@@ -238,6 +239,7 @@
       ((< now (List ref 4 c)) "Certificate invalid: not yet valid")
       ((>= now (List ref 5 c)) "Certificate invalid: expired")
       ((null? principals) "Certificate lacks principal list")
+      ((if (null? name) (not host?) #f) ())
       ((null? (List find (fn (_ p) (if host? (ssh-wild? p name) (str=? p name))) principals))
         "Certificate invalid: name is not a listed principal")
       ((if host? (not (null? (List ref 6 c))) #f) "Certificate contains unsupported critical options")

@@ -84,7 +84,9 @@ bgpid=
 fwdpid=
 xcertpid=
 ocertpid=
-trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill $bgpid ${ocertpid:-} 2>/dev/null; rm -rf "$fx"' EXIT
+xakpid=
+oakpid=
+trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill_tree $xakpid; kill $bgpid ${ocertpid:-} ${oakpid:-} 2>/dev/null; rm -rf "$fx"' EXIT
 "$db/dropbearkey" -t ed25519 -f "$fx/hostkey" > /dev/null 2>&1
 "$db/dropbearkey" -t ed25519 -f "$fx/dbkey" > /dev/null 2>&1
 ssh-keygen -q -t ed25519 -N '' -C x-ssh-server -f "$fx/osshkey"
@@ -603,6 +605,107 @@ if [ "$ours" = "$theirs" ]; then
 else
 	fail "certificates: a HostCertificate for another key: x-ssh '$ours', OpenSSH '$theirs'"
 fi
+
+# authorized_keys options: an x-ssh server and OpenSSH's sshd reading one
+# authorized_keys file, written afresh for each case: a line naming the
+# case's key, or a cert-authority line naming the user CA; each case run
+# by OpenSSH's client against both, the output, the status and the log's
+# key lines compared
+mkdir -p "$fx/ak"
+# NAME|the line's options|own: the case's key, ca: the user CA's|- or ssh-keygen's options for a certificate|the client's arguments
+akcases="no options||own|-|echo in
+command|command=\"$fx/forced\"|own|-|echo asked
+from taken|from=\"127.0.0.1,10.*\"|own|-|echo in
+from refused|from=\"10.0.0.0/8\"|own|-|echo in
+from negated|from=\"!127.0.0.1,*\"|own|-|echo in
+from pattern|FROM=\"127.0.?.1\"|own|-|echo in
+no-pty|no-pty|own|-|-tt tty
+restrict|restrict|own|-|-tt tty
+restrict then pty|restrict,pty|own|-|-tt tty
+no-port-forwarding|no-port-forwarding|own|-|-W 127.0.0.1:22
+environment|environment=\"A=b\",no-agent-forwarding|own|-|echo in
+unknown option|bogus|own|-|echo in
+open quote|command=\"x|own|-|echo in
+principals on a plain key|principals=\"$user\"|own|-|echo in
+cert-authority|cert-authority|ca|+|echo in
+cert-authority, the CA's own key|cert-authority|ca|-|echo in
+a CA without cert-authority||ca|+|echo in
+principals taken|cert-authority,principals=\"bob,alice\"|ca|-n alice|echo in
+principals refused|cert-authority,principals=\"bob\"|ca|-n alice|echo in
+cert-authority and no-pty|cert-authority,no-pty|ca|+|-tt tty
+forced commands alike|cert-authority,command=\"$fx/forced\"|ca|-O force-command=$fx/forced|echo asked
+forced commands differ|cert-authority,command=\"$fx/forced\"|ca|-O force-command=/bin/true|echo asked
+certificate's command|cert-authority|ca|-O force-command=$fx/forced|echo asked
+source-address refused|cert-authority|ca|-O source-address=10.0.0.0/8|echo in
+expired|cert-authority|ca|-V 20200101:20200102|echo in"
+i=0
+while IFS='|' read -r name opts key cert args; do
+	i=$((i + 1))
+	ssh-keygen -q -t ed25519 -N '' -C "a$i" -f "$fx/ak/a$i"
+	[ "$cert" = - ] && continue
+	case $cert in +) cert= ;; esac
+	case $cert in -n\ *) n= ;; *) n="-n $user" ;; esac
+	# shellcheck disable=SC2086
+	ssh-keygen -q -s "$fx/uca" -I "a$i" $n $cert "$fx/ak/a$i.pub"
+done <<CASES
+$akcases
+CASES
+xakport=$((port + 42))
+oakport=$((port + 43))
+"$X" -l ssh -- sshd -D -e -f /dev/null -h "$fx/certhost" -p "$xakport" -o ListenAddress=127.0.0.1 -o PidFile=none \
+	-o AuthorizedKeysFile="$fx/ak_keys" -o PasswordAuthentication=no -o LogLevel=VERBOSE > "$fx/xak.log" 2>&1 &
+xakpid=$!
+printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s/certhost\nAuthorizedKeysFile %s/ak_keys\nPidFile none\nUsePAM no\nStrictModes no\nPerSourcePenalties no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel VERBOSE\n' \
+	"$oakport" "$fx" "$fx" > "$fx/oak_config"
+/usr/sbin/sshd -D -e -f "$fx/oak_config" > "$fx/oak.log" 2>&1 &
+oakpid=$!
+started "$fx/xak.log" "$xakport"
+started "$fx/oak.log" "$oakport"
+# a log's key lines from a line on, ports taken out
+aklines() {
+	tail -n "+$2" "$1" | tr -d '\r' \
+		| grep -E 'Accepted (key|certificate|publickey)|Refusing certificate|Authentication tried|Refused by key options|invalid key option' \
+		| sed 's/ port [0-9]*//'
+}
+# OpenSSH's client through a port with an identity
+akrun() {
+	# shellcheck disable=SC2086
+	ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+		-o IdentitiesOnly=yes -o IdentityAgent=none -i "$3" -p "$1" -l "$user" $2 < /dev/null > "$fx/ak.out" 2>&1
+	s=$?
+	tr -d '\r' < "$fx/ak.out"
+	echo "status $s"
+}
+i=0
+while IFS='|' read -r name opts key cert args; do
+	i=$((i + 1))
+	if [ "$key" = own ]; then pub="$fx/ak/a$i.pub"; else pub="$fx/uca.pub"; fi
+	if [ "$key" = ca ] && [ "$cert" = - ]; then id="$fx/uca"; else id="$fx/ak/a$i"; fi
+	if [ -n "$opts" ]; then printf '%s %s\n' "$opts" "$(cat "$pub")"; else cat "$pub"; fi > "$fx/ak_keys"
+	case $args in -W*) a="$args 127.0.0.1" ;; -tt*) a="-tt 127.0.0.1 ${args#-tt }" ;; *) a="127.0.0.1 $args" ;; esac
+	xl=$(($(wc -l < "$fx/xak.log") + 1)); ol=$(($(wc -l < "$fx/oak.log") + 1))
+	xo=$(akrun "$xakport" "$a" "$id"); oo=$(akrun "$oakport" "$a" "$id")
+	sleep 1
+	xg=$(aklines "$fx/xak.log" "$xl"); og=$(aklines "$fx/oak.log" "$ol")
+	if [ "$xo" = "$oo" ] && [ "$xg" = "$og" ]; then
+		echo "ok: authorized_keys -- $name: $(printf '%s' "$xo" | tr '\n' ' ') ($(printf '%s\n' "$xg" | grep -c .) log lines alike)"
+	else
+		printf 'x-ssh:\n%s\n%s\nOpenSSH:\n%s\n%s\n' "$xo" "$xg" "$oo" "$og" > "$fx/client.err"
+		fail "authorized_keys: $name"
+	fi
+done <<CASES
+$akcases
+CASES
+# an option x-ssh does not serve lets no one in, where OpenSSH's sshd would
+printf 'permitopen="127.0.0.1:1" %s\n' "$(cat "$fx/ak/a1.pub")" > "$fx/ak_keys"
+xo=$(akrun "$xakport" "127.0.0.1 echo in" "$fx/ak/a1")
+if [ "$(printf %s "$xo" | tail -1)" = "status 255" ]; then
+	echo "ok: authorized_keys -- permitopen, not served, lets no one in"
+else
+	fail "authorized_keys: permitopen let the key in: $xo"
+fi
+kill_tree $xakpid
+kill $oakpid 2>/dev/null
 
 # ssh-keygen -s: x-ssh's and OpenSSH's sign the same keys with the same
 # arguments, under one time zone: what each says, its status, and what

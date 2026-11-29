@@ -465,3 +465,14 @@ tests/oracle/client.sh and tests/oracle/server.sh.
 ```
 ---
     (((1 "" 8080 "h" 80) (1 "*" 8080 "h" 80) (1 "/s" 4294967294 "h" 80) (3 "" 1080 "" 0) (2 "" 9 "/r" 4294967294)) ("local forward LOCALHOST:8080 -> h:80" "local forward *:8080 -> h:80" "local forward /s:-2 -> h:80" "dynamic forward LOCALHOST:1080 -> *" "remote forward LOCALHOST:9 -> /r:-2") "local forward *:8080 -> h:80" "remote forward LOCALHOST:9 -> /r:-2" (1 "" 8080 "h" 80) ())
+
+## user certificates
+
+### a certificate is offered as its algorithm and signed as the plain one
+
+```ssh
+(def %sa (eval (lit %sig-alg) (module ssh/transport)))
+(write (List map %sa (list "ssh-ed25519-cert-v01@openssh.com" "rsa-sha2-512-cert-v01@openssh.com" "ecdsa-sha2-nistp384-cert-v01@openssh.com" "rsa-sha2-256" "ssh-ed25519")))
+```
+---
+    ("ssh-ed25519" "rsa-sha2-512" "ecdsa-sha2-nistp384" "rsa-sha2-256" "ssh-ed25519")

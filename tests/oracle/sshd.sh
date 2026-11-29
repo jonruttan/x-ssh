@@ -29,6 +29,11 @@
 #            line and a principal naming the host, a principal pattern, a
 #            principal elsewhere, an expired certificate, the plain key
 #            known, another CA named
+#   user certificates  a third sshd trusting a user CA, with no authorized
+#            keys: an Ed25519 and an RSA certificate beside their keys, one
+#            for another principal, one by CertificateFile, a key without
+#            its certificate, each the same from x-ssh's client as from
+#            OpenSSH's; a sealed key's certificate under expect
 #   compression  -C: 120000-odd bytes of text and random bytes through
 #            cat both ways under zlib@openssh.com, the trace saying so;
 #            Compression no leaving it off
@@ -49,7 +54,7 @@ kill_tree() {
 dpid=
 cpid=
 spid=
-trap 'kill $dpid ${cpid2:-} 2>/dev/null; kill_tree $cpid; kill_tree $spid; rm -rf "$fx"' EXIT
+trap 'kill $dpid ${cpid2:-} ${upid:-} 2>/dev/null; kill_tree $cpid; kill_tree $spid; rm -rf "$fx"' EXIT
 ssh-keygen -q -t ed25519 -N '' -f "$fx/hostkey"
 ssh-keygen -q -t ed25519 -N '' -C x-ssh-sshd -f "$fx/userkey"
 cp "$fx/userkey.pub" "$fx/authorized_keys"
@@ -235,6 +240,59 @@ for case in "good|-n 127.0.0.1|$ca" "pattern|-n 127.0.0.*|$ca" "principal|-n els
 	fi
 done
 kill $cpid2 2>/dev/null
+
+# user certificates: an sshd that trusts a user CA and has no authorized
+# keys, so a certificate alone lets a user in; each case run by x-ssh's
+# client and by OpenSSH's, their output and status compared
+ssh-keygen -q -t ed25519 -N '' -f "$fx/uca"
+mkdir -p "$fx/uc"
+for k in ed rsa bad cf sealed; do
+	case $k in rsa) t="-t rsa -b 2048" ;; *) t="-t ed25519" ;; esac
+	pass=''; [ $k = sealed ] && pass=sesame
+	# shellcheck disable=SC2086
+	ssh-keygen -q $t -N "$pass" -C "uc-$k" -f "$fx/uc/$k"
+	principal=$user; [ $k = bad ] && principal=nobody
+	ssh-keygen -q -s "$fx/uca" -I "uc-$k" -n "$principal" "$fx/uc/$k.pub"
+done
+mv "$fx/uc/cf-cert.pub" "$fx/uc/elsewhere.pub"
+uport=$((port + 11))
+printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s/hostkey\nTrustedUserCAKeys %s/uca.pub\nAuthorizedKeysFile none\nPidFile %s/sshd3.pid\nUsePAM no\nStrictModes no\nPerSourcePenalties no\n' \
+	"$uport" "$fx" "$fx" "$fx" > "$fx/sshd3_config"
+"$sshd" -D -e -f "$fx/sshd3_config" > "$fx/sshd3.log" 2>&1 &
+upid=$!
+waitport $uport
+uopts="-F none -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentityAgent=none -o IdentitiesOnly=yes -o BatchMode=yes -o PreferredAuthentications=publickey -p $uport -l $user"
+for case in "ed25519 beside its key|-i $fx/uc/ed" "RSA beside its key|-i $fx/uc/rsa" "a principal not the user's|-i $fx/uc/bad" \
+	"CertificateFile|-i $fx/uc/cf -o CertificateFile=$fx/uc/elsewhere.pub" "the key alone|-i $fx/uc/cf"; do
+	label=${case%%|*}; extra=${case#*|}
+	# shellcheck disable=SC2086
+	HOME="$home" "$X" -l ssh -- ssh $uopts $extra 127.0.0.1 echo in > "$fx/both.out" 2>&1 < /dev/null; xs=$?; xo=$(said < "$fx/both.out")
+	# shellcheck disable=SC2086
+	ssh $uopts $extra 127.0.0.1 echo in > "$fx/both.out" 2>&1 < /dev/null; os=$?; oo=$(said < "$fx/both.out")
+	if [ "$xo" = "$oo" ] && [ "$xs" = "$os" ]; then
+		echo "ok: user certificates -- $label: $(printf '%s' "$xo" | tr '\n' ' ')"
+	else
+		printf 'x-ssh (%s): %s\nOpenSSH (%s): %s\n' "$xs" "$xo" "$os" "$oo" > "$fx/client.err"
+		tail -5 "$fx/sshd3.log" >> "$fx/client.err"
+		fail "user certificates: $label"
+	fi
+done
+# a sealed key's certificate: offered, the passphrase asked once the server takes it
+if command -v expect > /dev/null; then
+	# BatchMode=yes left out: the first value of an option is the one taken
+	sopts=$(printf %s "$uopts" | sed "s/ -o BatchMode=yes//")
+	for who in x-ssh openssh; do
+		if [ $who = x-ssh ]; then cmd="env HOME=$home $X -l ssh -- ssh"; else cmd=ssh; fi
+		expect -c "set timeout 60; spawn $cmd $sopts -i $fx/uc/sealed 127.0.0.1 echo in; expect \"passphrase\" { send \"sesame\\r\" }; expect eof" > "$fx/$who.exp" 2>&1
+	done
+	if grep -q '^in' "$fx/x-ssh.exp" && grep -q '^in' "$fx/openssh.exp"; then
+		echo "ok: user certificates -- a sealed key's certificate, its passphrase asked once the server takes it"
+	else
+		cat "$fx/x-ssh.exp" "$fx/openssh.exp" > "$fx/client.err"
+		fail "user certificates: sealed"
+	fi
+fi
+kill $upid 2>/dev/null
 
 # compression: -C against OpenSSH's server, text and random bytes each way
 awk 'BEGIN { for (i = 0; i < 20000; i++) printf "line %d of the compressed text\n", i }' > "$fx/z.in"

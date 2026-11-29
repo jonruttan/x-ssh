@@ -1104,6 +1104,13 @@
     (ssh-put-string out (first blob) (List ref 1 blob) (List ref 2 blob))
     (ssh-out-run out)))
 
+; The signature algorithm an algorithm is signed as: a certificate's
+; without its -cert-v01@openssh.com.
+(def %sig-alg
+  (fn (_ alg)
+    (def at (Str8 index-of "-cert-v01@openssh.com" alg))
+    (if (null? at) alg (Str8 sub 0 at alg))))
+
 ; Whether the server would take a key, asked before it is signed with:
 ; the request without its signature, answered as %auth-answer has it.
 ; What a key sealed under a passphrase is offered with, so the
@@ -1117,7 +1124,9 @@
 
 ; The request signed with an identity (ssh/pubkey's) as alg, and its
 ; answer as %auth-answer has it.  What is signed: the session id as a
-; string, then the request itself (RFC 4252 7).
+; string, then the request itself (RFC 4252 7).  A certificate is offered
+; as its algorithm, TYPE-cert-v01@openssh.com, and signed by its key as
+; the plain algorithm.
 (def ssh-auth-publickey!
   (fn (_ c user id alg)
     (def br (%pk-request user (ssh-identity-pubkey id) alg #t))
@@ -1125,7 +1134,7 @@
     (ssh-put-string signed (%slot c 7) 0 32)
     (ssh-put-bytes signed (first br) 0 (rest br))
     (def sgr (ssh-out-run signed))
-    (def sig (ssh-identity-sign id (list (first sgr) 0 (rest sgr)) alg))
+    (def sig (ssh-identity-sign id (list (first sgr) 0 (rest sgr)) (%sig-alg alg)))
     (def req (ssh-out))
     (ssh-put-bytes req (first br) 0 (rest br))
     (ssh-put-string req (first sig) (List ref 1 sig) (List ref 2 sig))

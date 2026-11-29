@@ -101,7 +101,9 @@ nistp521), for host keys and user keys, at either end.
   IdentityFile (`~/.ssh/id_rsa`, `id_ecdsa` and `id_ed25519` by default;
   OpenSSH's or Dropbear's key files, a key under a passphrase among
   them), IdentityAgent (SSH_AUTH_SOCK by default; the agent's keys
-  offered first, as OpenSSH orders them), IdentitiesOnly, ForwardAgent
+  offered first, as OpenSSH orders them), CertificateFile (a user
+  certificate, offered first; one at PATH-cert.pub beside a key file is
+  offered after its key, as OpenSSH offers it), IdentitiesOnly, ForwardAgent
   (yes for IdentityAgent's socket, or a socket of its own),
   StrictHostKeyChecking,
   UserKnownHostsFile,
@@ -264,8 +266,8 @@ container or x-os; where a connection has to be relied on, use OpenSSH.
   StrictHostKeyChecking says, and a changed key is always refused.
   A certificate's CA signature is checked as it is read.
 - **Random bytes** are read from `/dev/urandom`.
-- **Not served:** certificates at the server and user certificates at
-  the client, @revoked lines, security-key (`sk-`) key types,
+- **Not served:** certificates at the server, certificates held by
+  x-ssh's ssh-agent, @revoked lines, security-key (`sk-`) key types,
   hostbased and GSSAPI authentication, keyboard-interactive at the
   server (OpenSSH's serves it only through PAM or BSD auth),
   IPv6, and a proxy client's agent forwarding, which

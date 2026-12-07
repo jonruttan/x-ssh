@@ -118,21 +118,24 @@ addr_match_cidr_list has it; an IPv6 entry reads and takes no address.
 ---
     ((((2130706432 . 8) (167838211 . 32)) #f ((() . 128)) #f #f #f) (#t #t #f #f))
 
-### authorized_keys options: (FORCE FROM PRINCIPALS CA PTY PORT AGENT), or the reason they do not read
+### authorized_keys options: (FORCE FROM PRINCIPALS CA PTY PORT AGENT OPENS LISTENS EXPIRY), or the reason they do not read
 
 Names read in any case; restrict turns off what pty and the rest may
-turn back on; environment reads and is passed over; an option not
+turn back on; environment reads and is passed over; permitlisten's bare
+port listens on any host; the earliest expiry-time holds; an option not
 served lets no one in.
 
 ```ssh
 (def %ko (eval (lit %key-options) (module ssh/server)))
 (write (List map %ko
   (list "command=\"echo \\\"hi\\\"\",no-pty" "restrict,pty" "NO-AGENT-FORWARDING,from=\"10.0.0.0/8,!10.1.2.3\""
-        "cert-authority,principals=\"a,b\"" "environment=\"A=b\"" "environment=\"=b\"" "permitopen=\"h:1\""
+        "cert-authority,principals=\"a,b\"" "environment=\"A=b\"" "environment=\"=b\"" "tunnel=\"1\""
+        "permitopen=\"h:1\",permitopen=\"[::1]:*\",permitlisten=\"8080\",permitlisten=\"localhost:22\""
+        "expiry-time=\"20300101Z\",expiry-time=\"20250101Z\"" "permitopen=\"h\"" "permitopen=\"h:0\"" "permitlisten=\"[::1\"" "expiry-time=\"2030\""
         "bogus" "pty," "command=\"a\",command=\"b\"" "command=x" "command=\"x")))
 ```
 ---
-    (("echo \"hi\"" () () #f #f #t #t) (() () () #f #t #f #f) (() "10.0.0.0/8,!10.1.2.3" () #f #t #t #f) (() () "a,b" #t #t #t #t) (() () () #f #t #t #t) "invalid environment string" "\"permitopen\" is not served" "unknown key option" "unexpected end-of-options" "multiple \"command\" clauses" "missing start quote" "missing end quote")
+    (("echo \"hi\"" () () #f #f #t #t () () ()) (() () () #f #t #f #f () () ()) (() "10.0.0.0/8,!10.1.2.3" () #f #t #t #f () () ()) (() () "a,b" #t #t #t #t () () ()) (() () () #f #t #t #t () () ()) "invalid environment string" "\"tunnel\" is not served" (() () () #f #t #t #t (("h" . 1) ("::1" . "*")) (("*" . 8080) ("localhost" . 22)) ()) (() () () #f #t #t #t () () 1735689600) "invalid permission port" "invalid permission port" "invalid permission hostname" "invalid expires time" "unknown key option" "unexpected end-of-options" "multiple \"command\" clauses" "missing start quote" "missing end quote")
 
 ### from=: addresses, CIDR blocks and patterns, ! refusing; () when an entry does not read
 

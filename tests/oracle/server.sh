@@ -612,6 +612,8 @@ fi
 # by OpenSSH's client against both, the output, the status and the log's
 # key lines compared
 mkdir -p "$fx/ak"
+# a port for the remote forwards permitlisten limits
+lport=$((port + 44))
 # NAME|the line's options|own: the case's key, ca: the user CA's|- or ssh-keygen's options for a certificate|the client's arguments
 akcases="no options||own|-|echo in
 command|command=\"$fx/forced\"|own|-|echo asked
@@ -637,7 +639,19 @@ forced commands alike|cert-authority,command=\"$fx/forced\"|ca|-O force-command=
 forced commands differ|cert-authority,command=\"$fx/forced\"|ca|-O force-command=/bin/true|echo asked
 certificate's command|cert-authority|ca|-O force-command=$fx/forced|echo asked
 source-address refused|cert-authority|ca|-O source-address=10.0.0.0/8|echo in
-expired|cert-authority|ca|-V 20200101:20200102|echo in"
+expired|cert-authority|ca|-V 20200101:20200102|echo in
+expiry-time past|expiry-time=\"20200101\"|own|-|echo in
+expiry-time to come|EXPIRY-TIME=\"20990101\",expiry-time=\"20980101Z\"|own|-|echo in
+permitopen taken|permitopen=\"127.0.0.1:1\",permitopen=\"h:2\"|own|-|-W 127.0.0.1:1
+permitopen refused|permitopen=\"127.0.0.1:2\"|own|-|-W 127.0.0.1:1
+permitopen any port|permitopen=\"127.0.0.1:*\"|own|-|-W 127.0.0.1:1
+permitopen by name|permitopen=\"localhost:1\"|own|-|-W 127.0.0.1:1
+bad permitopen|permitopen=\"127.0.0.1\"|own|-|echo in
+permitlisten bare port|permitlisten=\"$lport\"|own|-|-R $lport:127.0.0.1:1 127.0.0.1 echo in
+permitlisten host|permitlisten=\"localhost:$lport\"|own|-|-R $lport:127.0.0.1:1 127.0.0.1 echo in
+permitlisten pattern|permitlisten=\"local*:*\"|own|-|-R $lport:127.0.0.1:1 127.0.0.1 echo in
+permitlisten refused|permitlisten=\"$((lport + 1))\"|own|-|-R $lport:127.0.0.1:1 127.0.0.1 echo in
+permitlisten on a cert-authority line|cert-authority,permitlisten=\"127.0.0.1:$lport\"|ca|+|-R $lport:127.0.0.1:1 127.0.0.1 echo in"
 i=0
 while IFS='|' read -r name opts key cert args; do
 	i=$((i + 1))
@@ -664,7 +678,7 @@ started "$fx/oak.log" "$oakport"
 # a log's key lines from a line on, ports taken out
 aklines() {
 	tail -n "+$2" "$1" | tr -d '\r' \
-		| grep -E 'Accepted (key|certificate|publickey)|Refusing certificate|Authentication tried|Refused by key options|invalid key option' \
+		| grep -E 'Accepted (key|certificate|publickey)|Refusing certificate|Authentication tried|Refused by key options|invalid key option|but the request was denied' \
 		| sed 's/ port [0-9]*//'
 }
 # OpenSSH's client through a port with an identity
@@ -682,7 +696,7 @@ while IFS='|' read -r name opts key cert args; do
 	if [ "$key" = own ]; then pub="$fx/ak/a$i.pub"; else pub="$fx/uca.pub"; fi
 	if [ "$key" = ca ] && [ "$cert" = - ]; then id="$fx/uca"; else id="$fx/ak/a$i"; fi
 	if [ -n "$opts" ]; then printf '%s %s\n' "$opts" "$(cat "$pub")"; else cat "$pub"; fi > "$fx/ak_keys"
-	case $args in -W*) a="$args 127.0.0.1" ;; -tt*) a="-tt 127.0.0.1 ${args#-tt }" ;; *) a="127.0.0.1 $args" ;; esac
+	case $args in -W*) a="$args 127.0.0.1" ;; -R*) a="-o ExitOnForwardFailure=yes $args" ;; -tt*) a="-tt 127.0.0.1 ${args#-tt }" ;; *) a="127.0.0.1 $args" ;; esac
 	xl=$(($(wc -l < "$fx/xak.log") + 1)); ol=$(($(wc -l < "$fx/oak.log") + 1))
 	xo=$(akrun "$xakport" "$a" "$id"); oo=$(akrun "$oakport" "$a" "$id")
 	sleep 1
@@ -696,13 +710,13 @@ while IFS='|' read -r name opts key cert args; do
 done <<CASES
 $akcases
 CASES
-# an option x-ssh does not serve lets no one in, where OpenSSH's sshd would
-printf 'permitopen="127.0.0.1:1" %s\n' "$(cat "$fx/ak/a1.pub")" > "$fx/ak_keys"
+# tunnel, not served, lets no one in, where OpenSSH's sshd would
+printf 'tunnel="1" %s\n' "$(cat "$fx/ak/a1.pub")" > "$fx/ak_keys"
 xo=$(akrun "$xakport" "127.0.0.1 echo in" "$fx/ak/a1")
 if [ "$(printf %s "$xo" | tail -1)" = "status 255" ]; then
-	echo "ok: authorized_keys -- permitopen, not served, lets no one in"
+	echo "ok: authorized_keys -- tunnel, not served, lets no one in"
 else
-	fail "authorized_keys: permitopen let the key in: $xo"
+	fail "authorized_keys: tunnel let the key in: $xo"
 fi
 kill_tree $xakpid
 kill $oakpid 2>/dev/null

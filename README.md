@@ -148,12 +148,12 @@ nistp521), for host keys and user keys, at either end.
   -cert-v01@openssh.com algorithms), PidFile,
   AuthorizedKeysFile (each line's options held to as OpenSSH's sshd
   holds them: command, from, no-pty, no-port-forwarding,
-  no-agent-forwarding, restrict and pty, and cert-authority with
-  principals, a certificate its CA signed letting its user in;
-  environment read and passed over; a line with expiry-time, permitopen,
-  permitlisten or tunnel lets no one in), TrustedUserCAKeys (a user
-  certificate its CA signed lets its user in when a principal is the user's name, as
-  OpenSSH's sshd checks it, its force-command, source-address and
+  no-agent-forwarding, restrict and pty, expiry-time, permitopen and
+  permitlisten (a forward refused logged in OpenSSH's words), and
+  cert-authority with principals, a certificate its CA signed letting
+  its user in; environment read and passed over; a line with tunnel
+  lets no one in), TrustedUserCAKeys (a user certificate its CA signed
+  lets its user in when a principal is the user's name, as OpenSSH's sshd checks it, its force-command, source-address and
   permit-pty, -port-forwarding and -agent-forwarding extensions held to,
   each refusal logged in OpenSSH's words), PubkeyAcceptedAlgorithms,
   HostKeyAlgorithms,

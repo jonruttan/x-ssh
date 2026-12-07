@@ -30,11 +30,12 @@ pidfile /var/run/sshd.pid
 authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2
 passwordauthentication yes
 pubkeyauthentication yes
-pubkeyacceptedalgorithms ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+pubkeyacceptedalgorithms ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+trustedusercakeys none
 ciphers chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com
 macs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512
 compression yes
-hostkeyalgorithms ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+hostkeyalgorithms ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
 permitemptypasswords no
 permitrootlogin prohibit-password
 allowtcpforwarding yes
@@ -103,6 +104,45 @@ subsystem sftp internal-sftp -R
 ```
 ---
     ("/home/jon/.ssh/authorized_keys" "/etc/ssh/keys/jon" "/home/jon/k%")
+
+### a certificate's source-address: addresses and CIDR blocks, refused when one does not read
+
+An entry with host bits set past its length does not read, as OpenSSH's
+addr_match_cidr_list has it; an IPv6 entry reads and takes no address.
+
+```ssh
+(import ssh/config ssh-config-cidrs ssh-config-cidrs-take?)
+(write (list (List map ssh-config-cidrs (list "127.0.0.0/8,10.1.2.3" "10.1.2.3/8" "::1/128" "300.1.1.1" "" "1.2.3.4/33"))
+  (List map (fn (_ ip) (ssh-config-cidrs-take? (ssh-config-cidrs "127.0.0.0/8,10.1.2.3,::1") ip)) (list "127.0.0.1" "10.1.2.3" "10.1.2.4" "128.0.0.1"))))
+```
+---
+    ((((2130706432 . 8) (167838211 . 32)) #f ((() . 128)) #f #f #f) (#t #t #f #f))
+
+### authorized_keys options: (FORCE FROM PRINCIPALS CA PTY PORT AGENT), or the reason they do not read
+
+Names read in any case; restrict turns off what pty and the rest may
+turn back on; environment reads and is passed over; an option not
+served lets no one in.
+
+```ssh
+(def %ko (eval (lit %key-options) (module ssh/server)))
+(write (List map %ko
+  (list "command=\"echo \\\"hi\\\"\",no-pty" "restrict,pty" "NO-AGENT-FORWARDING,from=\"10.0.0.0/8,!10.1.2.3\""
+        "cert-authority,principals=\"a,b\"" "environment=\"A=b\"" "environment=\"=b\"" "permitopen=\"h:1\""
+        "bogus" "pty," "command=\"a\",command=\"b\"" "command=x" "command=\"x")))
+```
+---
+    (("echo \"hi\"" () () #f #f #t #t) (() () () #f #t #f #f) (() "10.0.0.0/8,!10.1.2.3" () #f #t #t #f) (() () "a,b" #t #t #t #t) (() () () #f #t #t #t) "invalid environment string" "\"permitopen\" is not served" "unknown key option" "unexpected end-of-options" "multiple \"command\" clauses" "missing start quote" "missing end quote")
+
+### from=: addresses, CIDR blocks and patterns, ! refusing; () when an entry does not read
+
+```ssh
+(def %fo (eval (lit %from-ok?) (module ssh/server)))
+(write (list (List map (fn (_ ip) (%fo "10.0.0.0/8,!10.1.2.3" ip)) (list "10.9.9.9" "10.1.2.3" "11.0.0.1"))
+             (List map (fn (_ p) (%fo p "127.0.0.1")) (list "127.0.0.*" "!127.*,*" "127.0.0.1/33" "1?7.0.0.1" "" "127.0.0.2"))))
+```
+---
+    ((#t #f #f) (#t #f () #t () #f))
 
 ## passwords
 

@@ -38,7 +38,9 @@
   ssh-key-wrong-passphrase)
 (import ssh/known ssh-known-find ssh-known-remove!)
 (import ssh/pubkey ssh-pubkey-of ssh-pubkey-of-line ssh-pubkey-blob ssh-pubkey-type ssh-pubkey-label ssh-pubkey-bits ssh-ecdsa-curve
-  ssh-pubkey-base64 ssh-identity-pubkey ssh-identity-comment)
+  ssh-pubkey-base64 ssh-identity-pubkey ssh-identity-comment ssh-pubkey-cert? ssh-pubkey-certify)
+(import ssh/config ssh-config-cidrs)
+(import x/sys/date)
 
 (import x/core/doors str-byte-ref char->int str-byte-len str-make str->ptr ptr-set! obj-ref obj-set!)
 (def %cvt (prim-ref (lit convert) (lit to)))
@@ -477,6 +479,246 @@
                 (%say 1 (Str8 append path " updated.\nOriginal contents retained as " path ".old\n"))))
           0))))
 
+; --- certificates: -s -----------------------------------------------------
+;
+; What OpenSSH's ssh-keygen -s does: each public key certified by a CA's
+; key, written beside it as FILE-cert.pub (FILE's .pub taken off), the
+; certificate a user's or, under -h, a host's, with -I's key id, -n's
+; principals, -V's validity, -z's serial and -O's options.  Each refusal
+; is OpenSSH's, in its words.
+
+(def %die (fn (_ text) (Err raise 'value text ())))
+
+; A run of decimal digits as a number, or ().
+(def %int
+  (fn (_ t)
+    (def n (Str8 length t))
+    (if (if (> n 0) (List all? (fn (_ i) (if (>= (str-byte-ref t i) #\0) (<= (str-byte-ref t i) #\9) #f)) (List range 0 n)) #f)
+      (%cvt t (Type named INTEGER) 10)
+      ())))
+
+(def %prefix-ci?
+  (fn (_ p s) (if (< (Str8 length s) (Str8 length p)) #f (str=? (Str8 downcase (Str8 sub 0 (Str8 length p) s)) p))))
+
+(def %after (fn (_ n s) (Str8 sub n (- (Str8 length s) n) s)))
+
+; A span of time as OpenSSH's convtime reads it: numbers each followed by
+; s, m, h, d or w, the last one's unit seconds when it has none; () when
+; it does not read.
+(def %span
+  (fn (_ t)
+    (def n (Str8 length t))
+    (def unit
+      (fn (_ c)
+        (def u (List find (fn (_ p) (List any? (fn (_ x) (= c x)) (first p)))
+                 (list (pair (list #\s #\S) 1) (pair (list #\m #\M) 60) (pair (list #\h #\H) 3600)
+                       (pair (list #\d #\D) 86400) (pair (list #\w #\W) 604800))))
+        (if (null? u) () (rest u))))
+    ((fn (self i num total)
+       (match
+         ((= i n) (if (null? num) (if (= n 0) () total) (+ total num)))
+         ((if (>= (str-byte-ref t i) #\0) (<= (str-byte-ref t i) #\9) #f)
+           (self (+ i 1) (+ (* (if (null? num) 0 num) 10) (- (char->int (str-byte-ref t i)) 48)) total))
+         ((null? num) ())
+         (#t ((fn (_ u) (if (null? u) () (self (+ i 1) () (+ total (* num u))))) (unit (str-byte-ref t i))))))
+     0 () 0)))
+
+; A time as OpenSSH's parse_absolute_time reads it: YYYYMMDD, YYYYMMDDHHMM
+; or YYYYMMDDHHMMSS, in the local zone, or UTC with a Z after; () when it
+; does not read.
+(def %absolute
+  (fn (_ t)
+    (def len (Str8 length t))
+    (def utc (if (> len 0) (= (str-byte-ref t (- len 1)) #\Z) #f))
+    (def d (if utc (Str8 sub 0 (- len 1) t) t))
+    (def n (Str8 length d))
+    (def f (fn (_ at k) (if (< at n) (%int (Str8 sub at k d)) 0)))
+    (if (if (List any? (fn (_ k) (= k n)) (list 8 12 14)) (not (null? (%int d))) #f)
+      (do (def y (f 0 4)) (def mo (f 4 2)) (def da (f 6 2)) (def h (f 8 2)) (def mi (f 10 2)) (def s (f 12 2))
+          (if (if (< mo 1) #t (if (> mo 12) #t (if (< da 1) #t (if (> da 31) #t (if (> h 23) #t (if (> mi 59) #t (> s 61)))))))
+            ()
+            (if utc
+              (Date to-unix (list (pair (lit year) y) (pair (lit month) mo) (pair (lit day) da)
+                                  (pair (lit hour) h) (pair (lit minute) mi) (pair (lit second) s)))
+              (Sys local->unix y mo da h mi s))))
+      ())))
+
+; A 0x hexadecimal time, or a raise in ssh-keygen's words.
+(def %hex
+  (fn (_ t)
+    (def ds (List map (fn (_ i) ((fn (_ c) (match ((if (>= c #\0) (<= c #\9) #f) (- (char->int c) 48))
+                                                  ((if (>= c #\a) (<= c #\f) #f) (- (char->int c) 87))
+                                                  ((if (>= c #\A) (<= c #\F) #f) (- (char->int c) 55))
+                                                  (#t ())))
+                                 (str-byte-ref t i)))
+              (List range 2 (Str8 length t))))
+    (if (if (null? ds) #t (List any? null? ds)) (%die "Invalid certificate time: not a number")
+      (List fold (fn (_ acc d) (+ (* acc 16) d)) 0 ds))))
+
+; -V's validity as (FROM . TO), unix seconds, TO -1 for forever; or a
+; raise in ssh-keygen's words.
+(def %validity
+  (fn (_ spec now)
+    (def len (Str8 length spec))
+    (def colon (Str8 index-of ":" spec))
+    (def rel
+      (fn (_ t)
+        (def sp (%span (%after 1 t)))
+        (def neg (= (str-byte-ref t 0) #\-))
+        (match ((null? sp) (%die (Str8 append "Invalid relative certificate time " t)))
+               ((if neg (> sp now) #f) (%die (Str8 append "Certificate time " t " cannot be represented")))
+               (#t (if neg (- now sp) (+ now sp))))))
+    (def side
+      (fn (_ t word fixed what)
+        (match ((if (= (str-byte-ref t 0) #\-) #t (= (str-byte-ref t 0) #\+)) (rel t))
+               ((str=? t word) fixed)
+               ((if (> (Str8 length t) 1) (str=? (Str8 sub 0 2 t) "0x") #f) (%hex t))
+               (#t ((fn (_ v) (if (null? v) (%die (Str8 append "Invalid " what " time \"" t "\"")) v)) (%absolute t))))))
+    (match
+      ; +SPAN alone: from a minute back, on the minute, to SPAN on
+      ((if (> len 0) (if (= (str-byte-ref spec 0) #\+) (null? colon) #f) #f)
+        ((fn (_ sp) (if (null? sp) (%die (Str8 append "Invalid relative certificate life " spec))
+                      (pair (- (- now 59) (% (- now 59) 60)) (+ now sp))))
+         (%span (%after 1 spec))))
+      ((if (null? colon) #t (if (= colon 0) #t (= colon (- len 1))))
+        (%die (Str8 append "Invalid certificate life specification " spec)))
+      (#t (do (def from (side (Str8 sub 0 colon spec) "always" 0 "from"))
+              (def to (side (%after (+ colon 1) spec) "forever" -1 "to"))
+              (when (if (= from -1) #t (if (= to -1) #f (<= to from))) (%die "Empty certificate validity interval"))
+              (pair from to))))))
+
+(def %pad
+  (fn (_ n w) ((fn (_ s) (Str8 append (Str8 join "" (List map (fn (_ i) "0") (List range 0 (- w (Str8 length s))))) s)) (%num n))))
+
+; A time as OpenSSH's format_absolute_time spells it, in the local zone.
+(def %local-time
+  (fn (_ secs)
+    (def d (Date local secs))
+    (def g (fn (_ k) (rest (List find (fn (_ p) (eq? (first p) k)) d))))
+    (Str8 append (%pad (g (lit year)) 4) "-" (%pad (g (lit month)) 2) "-" (%pad (g (lit day)) 2) "T"
+                 (%pad (g (lit hour)) 2) ":" (%pad (g (lit minute)) 2) ":" (%pad (g (lit second)) 2))))
+
+; A validity as ssh-keygen tells it: forever, before, after, or from and to.
+(def %valid-words
+  (fn (_ v)
+    (match ((if (= (first v) 0) (= (rest v) -1) #f) "forever")
+           ((= (first v) 0) (Str8 append "before " (%local-time (rest v))))
+           ((= (rest v) -1) (Str8 append "after " (%local-time (first v))))
+           (#t (Str8 append "from " (%local-time (first v)) " to " (%local-time (rest v)))))))
+
+; The options a certificate carries, -O's applied in order to the flags it
+; starts with -- each permit- for a user's, none for a host's -- as
+; (CRITICAL EXTENSIONS), each ((NAME . VALUE) ...) ordered by name, VALUE
+; () for a flag; or a raise in ssh-keygen's words.
+(def %cert-options
+  (fn (_ options host)
+    (def toggles (list "x11-forwarding" "agent-forwarding" "port-forwarding" "pty" "user-rc"))
+    (def full (fn (_ t) (if (str=? t "x11-forwarding") "permit-X11-forwarding" (Str8 append "permit-" t))))
+    (def without (fn (_ fs f) (List filter (fn (_ x) (not (str=? x f))) fs)))
+    (def with (fn (_ fs f) (List append (without fs f) (list f))))
+    (def state
+      (List fold
+        (fn (_ st opt)
+          (def fs (first st)) (def force (List ref 1 st)) (def source (List ref 2 st)) (def custom (List ref 3 st))
+          (def lo (Str8 downcase opt))
+          (def toggle (List find (fn (_ t) (if (str=? lo (Str8 append "no-" t)) #t (str=? lo (Str8 append "permit-" t)))) toggles))
+          (match
+            ((str=? lo "clear") (list () force source custom))
+            ((not (null? toggle)) (list (if (%prefix-ci? "no-" lo) (without fs (full toggle)) (with fs (full toggle))) force source custom))
+            ((str=? lo "touch-required") (list (without fs "no-touch-required") force source custom))
+            ((str=? lo "no-touch-required") (list (with fs "no-touch-required") force source custom))
+            ((str=? lo "no-verify-required") (list (without fs "verify-required") force source custom))
+            ((str=? lo "verify-required") (list (with fs "verify-required") force source custom))
+            ((%prefix-ci? "force-command=" opt)
+              (do (def v (%after 14 opt))
+                  (when (= (Str8 length v) 0) (%die "Empty force-command option"))
+                  (unless (null? force) (%die "force-command already specified"))
+                  (list fs v source custom)))
+            ((%prefix-ci? "source-address=" opt)
+              (do (def v (%after 15 opt))
+                  (when (= (Str8 length v) 0) (%die "Empty source-address option"))
+                  (unless (null? source) (%die "source-address already specified"))
+                  (unless (pair? (ssh-config-cidrs v)) (%die "Invalid source-address list"))
+                  (list fs force v custom)))
+            ((if (%prefix-ci? "extension:" opt) #t (%prefix-ci? "critical:" opt))
+              (do (def crit (%prefix-ci? "critical:" opt))
+                  (def body (%after (if crit 9 10) opt))
+                  (def eq (Str8 index-of "=" body))
+                  (def e (if (null? eq) (pair body ()) (pair (Str8 sub 0 eq body) (%after (+ eq 1) body))))
+                  (list fs force source (List append custom (list (pair crit e))))))
+            (#t (%die (Str8 append "Unsupported certificate option \"" opt "\"")))))
+        (list (if host () (List map full toggles)) () () ())
+        options))
+    (def fs (first state)) (def force (List ref 1 state)) (def source (List ref 2 state)) (def custom (List ref 3 state))
+    (def before?
+      (fn (_ a b)
+        (if (str=? (first a) (first b))
+          (if (null? (rest a)) (not (null? (rest b))) (if (null? (rest b)) #f (Str8 <? (rest a) (rest b))))
+          (Str8 <? (first a) (first b)))))
+    (def flag? (fn (_ f) (List any? (fn (_ x) (str=? x f)) fs)))
+    (list (List sort before?
+            (List append (if (null? force) () (list (pair "force-command" force)))
+                         (if (null? source) () (list (pair "source-address" source)))
+                         (if (flag? "verify-required") (list (pair "verify-required" ())) ())
+                         (List map rest (List filter first custom))))
+          (List sort before?
+            (List append (List map (fn (_ f) (pair f ())) (List filter (fn (_ f) (not (str=? f "verify-required"))) fs))
+                         (List map rest (List filter (fn (_ c) (not (first c))) custom)))))))
+
+; A public key file's key and comment, as ssh-keygen loads it: the file,
+; or else FILE.pub; or a raise in its words.
+(def %public-of
+  (fn (_ path)
+    (def try (fn (_ p) ((fn (_ k) (if (if (pair? k) (null? (first k)) #f) k ())) (%read-key p ()))))
+    (def k ((fn (_ k) (if (null? k) (try (Str8 append path ".pub")) k)) (try path)))
+    (if (null? k)
+      (%die (Str8 append "load pubkey \"" path "\": " (if (File exists? path) "invalid format" "No such file or directory")))
+      k)))
+
+; -s: the certificates made, as above; a sealed CA key opened with -P's
+; passphrase or the one asked for.  The exit status.
+(def %certify
+  (fn (_ ca-path id host principals validity serial options pass quiet files)
+    (guard (e (%fatal (e msg)))
+      (def times (if (null? validity) (pair 0 -1) (%validity validity (Sys now))))
+      (def autoinc (if (null? serial) #f (if (> (Str8 length serial) 0) (= (str-byte-ref serial 0) #\+) #f)))
+      (def first-serial
+        (if (null? serial) 0
+          ((fn (_ t) ((fn (_ n) (if (null? n) (%die (Str8 append "Invalid serial number \"" t "\"")) n)) (%int t)))
+           (if autoinc (%after 1 serial) serial))))
+      (if (null? files)
+        (do (%say 2 "Too few arguments.\r\n") 1)
+        (do (when (null? id) (%die "Must specify key id (-I) when certifying"))
+            (when (null? principals) (%say 2 "Warning: certificate will contain no principals (-n)\r\n"))
+            (def opts (%cert-options options host))
+            (def names (if (null? principals) () (Str8 split "," principals)))
+            (when (List any? (fn (_ p) (= (Str8 length p) 0)) names) (%die "Empty principal name"))
+            (def ca (%read-key ca-path (fn (_) (if (null? pass) (%secret "Enter passphrase: ") pass))))
+            (match
+              ((%wrong ca) (%die (Str8 append "Load key \"" ca-path "\": " ssh-key-wrong-passphrase)))
+              ((if (null? ca) #t (null? (first ca)))
+                (%die (Str8 append "Load key \"" ca-path "\": " (if (File exists? ca-path) "invalid format" "No such file or directory")))))
+            (List fold
+              (fn (_ n path)
+                (def pub (%public-of path))
+                (def key (List ref 1 pub))
+                (when (ssh-pubkey-cert? key)
+                  (%die (Str8 append "do_ca_sign: key \"" path "\" type " (ssh-pubkey-label key) " cannot be certified")))
+                (def cert (ssh-pubkey-certify key (first ca) n (if host 2 1) id names (first times) (rest times)
+                            (first opts) (List ref 1 opts) (ssh-random 32)))
+                (def base (if (if (> (Str8 length path) 4) (str=? (%after (- (Str8 length path) 4) path) ".pub") #f)
+                            (Str8 sub 0 (- (Str8 length path) 4) path) path))
+                (def out (Str8 append base "-cert.pub"))
+                (unless (%write out (Str8 append (ssh-pubkey-type cert) " " (ssh-pubkey-base64 cert) " " (List ref 2 pub) "\n") 420)
+                  (%die (Str8 append "Unable to save public key to " out)))
+                (unless quiet
+                  (%say 2 (Str8 append "Signed " (if host "host" "user") " key " out ": id \"" id "\" serial " (%num n)
+                                       (if (null? principals) "" (Str8 append " for " principals))
+                                       " valid " (%valid-words times) "\r\n")))
+                (if autoinc (+ n 1) n))
+              first-serial files)
+            0)))))
+
 ; The key tool's plan done; the exit status.
 (def ssh-keygen-main
   (fn (_ what)
@@ -487,6 +729,7 @@
       ((eq? (first what) (lit fingerprint)) (%fingerprint (a 1) (a 2)))
       ((eq? (first what) (lit passphrase)) (%passphrase (a 1) (a 2) (a 3) (a 4)))
       ((eq? (first what) (lit hosts)) (%hosts (a 1)))
+      ((eq? (first what) (lit certify)) (%certify (a 1) (a 2) (a 3) (a 4) (a 5) (a 6) (a 7) (a 8) (a 9) (a 10)))
       ((eq? (first what) (lit find)) (%find (a 1) (a 2)))
       (#t (%remove (a 1) (a 2))))))
 

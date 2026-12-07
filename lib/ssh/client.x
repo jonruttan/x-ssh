@@ -32,7 +32,7 @@
 (import ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add! ssh-known-cas ssh-known-ca)
 (import ssh/keygen ssh-blob-fingerprint)
 (import ssh/pubkey ssh-pubkey-blob ssh-pubkey-label ssh-pubkey-algorithms ssh-pubkey-base64 ssh-pubkey-type
-  ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-cert-check)
+  ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-cert-check ssh-pubkey-of-line)
 (import ssh/agent ssh-agent-connect ssh-agent-identities ssh-agent-identity)
 (import ssh/config ssh-config-read ssh-config-options ssh-config-first ssh-config-all ssh-config-faults
   ssh-config-tilde ssh-config-time ssh-config-patterns? ssh-config-ssh-keywords
@@ -429,6 +429,7 @@
           (pair (lit kbdint-devices) (ssh-config-one lines "kbdinteractivedevices" ""))
           (pair (lit agent) (%agent-socket (ssh-config-one lines "identityagent" "SSH_AUTH_SOCK") path))
           (pair (lit identities-only) (ssh-config-yes? lines "identitiesonly" #f))
+          (pair (lit certs) (List map path (List flat-map (fn (_ a) a) (ssh-config-all lines "certificatefile"))))
           ; ForwardAgent yes forwards IdentityAgent's socket; a path or $NAME its own
           (pair (lit forward-agent)
                 ((fn (_ v) (match ((str=? (Str8 downcase v) "yes") (%agent-socket (ssh-config-one lines "identityagent" "SSH_AUTH_SOCK") path))
@@ -477,6 +478,7 @@
           (list (Str8 append "host " (%get s (lit host))) (Str8 append "user " (%get s (lit user)))
                 (Str8 append "hostname " (%get s (lit hostname))) (Str8 append "port " (%num (%get s (lit port)))))
           (List map (fn (_ i) (Str8 append "identityfile " (first i))) (%get s (lit identities)))
+          (List map (fn (_ p) (Str8 append "certificatefile " p)) (%get s (lit certs)))
           (list (Str8 append "userknownhostsfile " (Str8 join " " (%get s (lit known))))
                 (Str8 append "globalknownhostsfile " (Str8 join " " (%get s (lit global))))
                 (Str8 append "stricthostkeychecking " (%get s (lit strict)))
@@ -738,11 +740,55 @@
                   (#t (list (list (List ref 1 k) (first k) (List ref 2 k) #f)))))
               held))
           (def rest-files (List filter (fn (_ f) (not (List any? (fn (_ k) (same? (List ref 1 f) (first k))) held))) files))
+          ; (PATH KEY ID HOW): HOW what -v says after the key
+          (def plain (List append (List map (fn (_ i) (list (first i) (List ref 1 i) (List ref 2 i) (if (List ref 3 i) " explicit agent" " agent"))) from-agent)
+                                  (List map (fn (_ i) (List append i (list ""))) rest-files)))
+          ; the identity a certificate's key signs with, among those
+          (def signer
+            (fn (_ cert)
+              (def want (ssh-pubkey-base64 (ssh-pubkey-plain cert)))
+              (List find (fn (_ i) (str=? (ssh-pubkey-base64 (List ref 1 i)) want)) plain)))
+          (def with-cert (fn (_ i cert) (list (first i) cert (%as-cert (List ref 2 i) cert) (List ref 3 i))))
+          ; CertificateFile's first, then each file's PATH-cert.pub after it
+          (def given
+            (List flat-map
+              (fn (_ p)
+                (def cert (%user-cert p tr))
+                (def i (if (null? cert) () (signer cert)))
+                (if (null? i) () (list (list p cert (%as-cert (List ref 2 i) cert) "" (first i)))))
+              (%get s (lit certs))))
+          (def all
+            (List append given
+              (List flat-map
+                (fn (_ i)
+                  (def cert (if (str=? (List ref 3 i) " agent") () (%user-cert (Str8 append (first i) "-cert.pub") tr)))
+                  (if (if (null? cert) #t (not (str=? (ssh-pubkey-base64 (ssh-pubkey-plain cert)) (ssh-pubkey-base64 (List ref 1 i)))))
+                    (list i)
+                    (list i (with-cert i cert))))
+                plain)))
           (unless (null? tr)
-            (do (List for-each (fn (_ i) (tr (Str8 append "Will attempt key: " (first i) " " (%key-words (List ref 1 i)) (if (List ref 3 i) " explicit agent" " agent"))))
-                  from-agent)
-                (List for-each (fn (_ i) (tr (Str8 append "Will attempt key: " (first i) " " (%key-words (List ref 1 i))))) rest-files)))
-          (List append (List map (fn (_ i) (List take 3 i)) from-agent) rest-files)))))
+            (List for-each (fn (_ i) (tr (Str8 append "Will attempt key: " (first i) " " (%key-words (List ref 1 i)) (List ref 3 i)))) all))
+          (List map (fn (_ i) (if (= (List length i) 5) (list (List ref 4 i) (List ref 1 i) (List ref 2 i)) (List take 3 i))) all)))))
+
+; A user certificate from a file, or () when there is none, it does not
+; read, or it is not a user certificate.
+(def %user-cert
+  (fn (_ path tr)
+    (if (not (File exists? path)) ()
+      (guard (e ())
+        (def ws (Str8 split " " (first (Str8 split "\n" (File read-all path)))))
+        (def key (ssh-pubkey-of-line (first ws) (List ref 1 ws)))
+        (match
+          ((null? key) ())
+          ((not (ssh-pubkey-cert? key)) ())
+          ((not (= (List ref 1 (ssh-pubkey-cert key)) 1))
+            (do (unless (null? tr) (tr (Str8 append "pubkey_prepare: ignoring certificate " path ": not a user certificate"))) ()))
+          (#t key))))))
+
+; An identity signing as a certificate: its secret, the certificate for
+; its key; () for none, a sealed key opened when it is offered.
+(def %as-cert
+  (fn (_ id cert) (if (null? id) () (list cert (List ref 1 id) (List ref 2 id)))))
 
 ; The agent's keys, each (KEY COMMENT ID), ID an identity the agent signs
 ; for; () when IdentityAgent names none or it does not answer.
@@ -755,18 +801,24 @@
         (List map (fn (_ k) (list (first k) (List ref 1 k) (ssh-agent-identity fd (first k) (List ref 1 k))))
           (ssh-agent-identities fd))))))
 
-; A key as -v names it: its label and fingerprint.
-(def %key-words (fn (_ key) (Str8 append (ssh-pubkey-label key) " " (ssh-blob-fingerprint (ssh-pubkey-blob key)))))
+; A key as -v names it: its label and fingerprint, a certificate's its
+; key's.
+(def %key-words (fn (_ key) (Str8 append (ssh-pubkey-label key) " " (ssh-blob-fingerprint (ssh-pubkey-blob (ssh-pubkey-plain key))))))
 
 ; The algorithm a key signs with: its own, or for RSA the first of
 ; rsa-sha2-512 and rsa-sha2-256 the server's server-sig-algs names --
-; the first when it named none.
+; the first when it named none.  A certificate is offered as its type, an
+; RSA one as the -cert-v01@openssh.com form of the signature chosen, as
+; OpenSSH's key_sig_algorithm names it.
 (def %alg-for
   (fn (_ c key)
     (def algs (ssh-pubkey-algorithms key))
     (def said (ssh-server-sig-algs c))
-    ((fn (_ a) (if (null? a) (first algs) a))
-     (if (null? said) () (List find (fn (_ a) (List any? (fn (_ x) (str=? x a)) said)) algs)))))
+    (def alg ((fn (_ a) (if (null? a) (first algs) a))
+              (if (null? said) () (List find (fn (_ a) (List any? (fn (_ x) (str=? x a)) said)) algs))))
+    (match ((not (ssh-pubkey-cert? key)) alg)
+           ((eq? (first key) (lit rsa)) (Str8 append alg "-cert-v01@openssh.com"))
+           (#t (ssh-pubkey-type key)))))
 
 ; A sealed key opened, its passphrase asked for up to
 ; NumberOfPasswordPrompts times as OpenSSH's load_identity_file asks; ()
@@ -805,7 +857,8 @@
           (if (not (eq? q (lit pk-ok))) q
             (do (unless (null? tr) (tr (Str8 append "Server accepts key: " (first id) " " (%key-words key))))
                 (def opened (%open-identity s (first id) tr))
-                (if (null? opened) answer (ssh-auth-publickey! c user opened alg))))))))
+                (if (null? opened) answer
+                  (ssh-auth-publickey! c user (if (ssh-pubkey-cert? key) (%as-cert opened key) opened) alg))))))))
 
 ; Text the server chose, written as fmprintf writes it: its control
 ; characters but newline and tab said as ?.

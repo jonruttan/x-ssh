@@ -67,6 +67,12 @@
     (ssh-put-byte out (>> n 8))
     (ssh-put-byte out n)))
 
+; A uint64, its 64 bits as x-lang's wrapping integer holds them: -1 is
+; every bit set.
+(def ssh-put-uint64
+  (fn (_ out n)
+    (List for-each (fn (_ k) (ssh-put-byte out (>> n k))) (list 56 48 40 32 24 16 8 0))))
+
 ; The bytes start..start+len of s, raw.
 (def ssh-put-bytes
   (fn (_ out s start len)
@@ -191,6 +197,6 @@
     ((fn (self i)
        (if (= i n) #t (if (= (%byte x (+ xs i)) (%byte y (+ ys i))) (self (+ i 1)) #f))) 0)))
 
-(provide ssh/bytes ssh-in-at ssh-out ssh-put-byte ssh-put-bool ssh-put-uint32 ssh-put-bytes ssh-put-string ssh-put-text ssh-put-mpint ssh-put-names ssh-out-run
+(provide ssh/bytes ssh-in-at ssh-out ssh-put-byte ssh-put-bool ssh-put-uint32 ssh-put-uint64 ssh-put-bytes ssh-put-string ssh-put-text ssh-put-mpint ssh-put-names ssh-out-run
   ssh-in ssh-in-left ssh-in-buf ssh-get-byte ssh-get-bool ssh-get-uint32 ssh-get-string ssh-get-bytes ssh-get-text ssh-get-names
   ssh-copy ssh-join ssh-same-bytes?)

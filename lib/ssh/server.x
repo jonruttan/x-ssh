@@ -43,7 +43,7 @@
 (import x/codec/ed25519)
 (import x/codec/crypt)
 (import x/sys/syslog)
-(import ssh/keygen ssh-key-fingerprint ssh-blob-fingerprint)
+(import ssh/keygen ssh-key-fingerprint ssh-blob-fingerprint ssh-keygen-time)
 (import ssh/pubkey ssh-pubkey-of ssh-pubkey-type ssh-pubkey-label ssh-pubkey-blob ssh-pubkey-algorithms ssh-pubkey-verify?
   ssh-pubkey-base64 ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-cert-check ssh-pubkey-of-line
   ssh-identity-pubkey ssh-wild?)
@@ -342,12 +342,14 @@
 ; name the user, its critical options are ones served and its
 ; source-address takes the client's address.  Each refusal is logged in
 ; OpenSSH's words.  What the user may do once in is a key's grant: (FORCE
-; PTY PORT AGENT), FORCE the command run in place of the one asked or (),
-; then whether a terminal, forwarding and the agent may be had -- a
+; PTY PORT AGENT OPENS LISTENS), FORCE the command run in place of the one
+; asked or (), then whether a terminal, forwarding and the agent may be
+; had, then the (HOST . PORT) pairs a forward may connect to and listen
+; on, () any, PORT a number or "*" -- a
 ; certificate's force-command and its extensions, an authorized_keys key
 ; its line's options.
 
-(def %all-granted (list () #t #t #t))
+(def %all-granted (list () #t #t #t () ()))
 
 (def %words
   (fn (_ line) (List filter (fn (_ w) (> (Str8 length w) 0)) (Str8 split " " (Str8 join " " (Str8 split "\t" line))))))
@@ -415,7 +417,7 @@
                     (refuse "Refused by certificate options")))
               (#t
                 (do (%log-at "verbose" (Str8 append "Accepted certificate ID \"" (List ref 2 c) "\" (serial " (%num (first c)) ") signed by " ca-words " via " cas))
-                    (pair (first o) (rest (rest o)))))))))))
+                    (List append (pair (first o) (rest (rest o))) (list () ()))))))))))
 
 ; --- authorized_keys options -----------------------------------------------
 ;
@@ -424,13 +426,15 @@
 ; and pty, port-forwarding, agent-forwarding, x11-forwarding, user-rc,
 ; touch-required and verify-required, each with no- before it.
 ; environment is read and passed over, as OpenSSH's sshd passes it over
-; without PermitUserEnvironment.  expiry-time, permitopen, permitlisten
-; and tunnel are not served: a line with one lets no one in.
+; without PermitUserEnvironment.  expiry-time, permitopen and permitlisten
+; are held to; tunnel is not served: a line with it lets no one in.
 
-; The options of a line's text: (FORCE FROM PRINCIPALS CA PTY PORT AGENT),
+; The options of a line's text: (FORCE FROM PRINCIPALS CA PTY PORT AGENT
+; OPENS LISTENS EXPIRY), OPENS and LISTENS (HOST . PORT) pairs, EXPIRY a
+; time or (),
 ; FORCE, FROM and PRINCIPALS the values given or (); or the reason they
 ; do not read, in OpenSSH's words.
-(def %no-options (list () () () #f #t #t #t))
+(def %no-options (list () () () #f #t #t #t () () ()))
 (def %key-options
   (fn (_ text)
     (def n (Str8 length text))
@@ -448,7 +452,29 @@
           "missing start quote")))
     (def flags (list "port-forwarding" "agent-forwarding" "x11-forwarding" "touch-required" "verify-required" "pty" "user-rc"))
     (def valued-names (list "command" "principals" "from" "expiry-time" "environment" "permitopen" "permitlisten" "tunnel"))
-    (def put (fn (_ o k v) (List map (fn (_ i) (if (= i k) v (List ref i o))) (List range 0 7))))
+    (def put (fn (_ o k v) (List map (fn (_ i) (if (= i k) v (List ref i o))) (List range 0 10))))
+    ; a permitopen or permitlisten value, HOST:PORT, [HOST]:PORT for an
+    ; IPv6 address: (HOST . PORT), PORT a number or "*"; or the reason
+    (def permit
+      (fn (_ v)
+        (def m (Str8 length v))
+        (def bracket (if (> m 0) (= (str-byte-ref v 0) #\[) #f))
+        (def close (if bracket (Str8 index-of "]" v) ()))
+        (def colon (match ((not bracket) (Str8 index-of ":" v))
+                          ((null? close) ())
+                          ((if (< (+ close 1) m) (= (str-byte-ref v (+ close 1)) #\:) #f) (+ close 1))
+                          (#t ())))
+        (def host (match ((not (null? close)) (Str8 sub 1 (- close 1) v))
+                         ((null? colon) v)
+                         (#t (Str8 sub 0 colon v))))
+        (def port (if (null? colon) () (Str8 sub (+ colon 1) (- m colon 1) v)))
+        (def number (if (null? port) () (ssh-config-int-or-nil port)))
+        (match
+          ((if bracket (null? close) #f) "invalid permission hostname")
+          ((null? port) "invalid permission port")
+          ((str=? port "*") (pair host "*"))
+          ((if (null? number) #t (if (< number 1) #t (> number 65535))) "invalid permission port")
+          (#t (pair host number)))))
     ((fn (self i o)
        (def k ((fn (self j) (if (if (< j n) (not (List any? (fn (_ c) (= (at j) c)) (list #\= #\, #\space #\tab))) #f) (self (+ j 1)) j)) i))
        (def word (Str8 downcase (Str8 sub i (- k i) text)))
@@ -470,6 +496,17 @@
                   ((str=? word "principals") (pair (put o 2 (first q)) (rest q)))
                   ((str=? word "environment")
                     (if ((fn (_ e) (if (null? e) #f (> e 0))) (Str8 index-of "=" (first q))) (pair o (rest q)) "invalid environment string"))
+                  ((str=? word "expiry-time")
+                    ((fn (_ t)
+                       (match ((if (null? t) #t (= t 0)) "invalid expires time")
+                              ((if (null? (List ref 9 o)) #f (< (List ref 9 o) t)) (pair o (rest q)))
+                              (#t (pair (put o 9 t) (rest q)))))
+                     (ssh-keygen-time (first q))))
+                  ((str=? word "permitopen")
+                    ((fn (_ p) (if (str? p) p (pair (put o 7 (List append (List ref 7 o) (list p))) (rest q)))) (permit (first q))))
+                  ((str=? word "permitlisten")
+                    ((fn (_ p) (if (str? p) p (pair (put o 8 (List append (List ref 8 o) (list p))) (rest q))))
+                     (permit (if (null? (Str8 index-of ":" (first q))) (Str8 append "*:" (first q)) (first q)))))
                   (#t (Str8 append "\"" word "\" is not served"))))
               (quoted (+ k 1))))
            (valued "unknown key option")
@@ -543,6 +580,8 @@
           ((not (if (str=? (List ref 3 l) type) (str=? (List ref 4 l) b64) #f)) ())
           ((str? o) (do (%debug (Str8 append loc ": bad key options: " o)) ()))
           ((if cert? (not (List ref 3 o)) (List ref 3 o)) ())
+          ((if (null? (List ref 9 o)) #f (< (List ref 9 o) (Sys now)))
+            (do (%debug (Str8 append loc ": entry expired at " (%num (List ref 9 o)))) (refused "Refused by key options")))
           ((if (not (null? (List ref 2 o))) (not (List ref 3 o)) #f)
             (do (%debug (Str8 append loc ": principals on non-CA key")) (refused "Refused by key options")))
           ((not (if (null? from-ok) #f from-ok))
@@ -552,7 +591,7 @@
                 (refused "Refused by key options")))
           ((not cert?)
             (do (%log-at "verbose" (Str8 append "Accepted key " fp " found at " loc))
-                (list (first o) (List ref 4 o) (List ref 5 o) (List ref 6 o))))
+                (list (first o) (List ref 4 o) (List ref 5 o) (List ref 6 o) (List ref 7 o) (List ref 8 o))))
           (#t
             (do (def co (%cert-options c))
                 (def principals (List ref 2 o))
@@ -574,7 +613,8 @@
                     (do (%log-at "verbose" (Str8 append "Accepted certificate ID \"" (List ref 2 c) "\" (serial " (%num (first c))
                                                         ") signed by CA " fp " found at " loc))
                         (list (if (null? (first o)) (first co) (first o))
-                              (if (List ref 4 o) (List ref 2 co) #f) (if (List ref 5 o) (List ref 3 co) #f) (if (List ref 6 o) (List ref 4 co) #f))))))))))
+                              (if (List ref 4 o) (List ref 2 co) #f) (if (List ref 5 o) (List ref 3 co) #f) (if (List ref 6 o) (List ref 4 co) #f)
+                              (List ref 7 o) (List ref 8 o))))))))))
     ((fn (self ls) (if (null? ls) () ((fn (_ g) (if (null? g) (self (rest ls)) g)) (line-grant (first ls)))))
      (%key-lines (%key-files (%get s (lit authorized)) user (%home user))))))
 
@@ -842,7 +882,7 @@
 ; be had, 15 the command forced in place of the one asked, or ().
 (def %CHANNELS 1) (def %NEXT 2) (def %MOVED 3) (def %FORWARDING 4) (def %SESSION 5)
 (def %REMOTE 6) (def %GATEWAY 7) (def %LISTENERS 8) (def %ACCEPT 9) (def %ENV 10) (def %SUBSYSTEMS 11)
-(def %AGENT-OK 12) (def %AGENT 13) (def %PTY-OK 14) (def %FORCE 15)
+(def %AGENT-OK 12) (def %AGENT 13) (def %PTY-OK 14) (def %FORCE 15) (def %OPENS 16) (def %LISTENS 17) (def %FROM 18)
 (def %rn (fn (_ run i) (obj-ref run i)))
 (def %rn! (fn (_ run i v) (obj-set! run i v)))
 (def %min (fn (_ a b) (if (< a b) a b)))
@@ -906,6 +946,25 @@
     (def r (Socket resolve host))
     (if (null? r) host (if (pair? r) (first r) r))))
 
+; Whether a key's permitopen or permitlisten pairs take host and port, ()
+; taking every one: permitopen's host the one asked or "*", as OpenSSH's
+; open_match has it; permitlisten's a pattern the host asked matches, in
+; any case, as its remote_open_match has it.
+(def %permitted?
+  (fn (_ pairs host port listen?)
+    (if (null? pairs) #t
+      (List any? (fn (_ p) (if (if (str? (rest p)) #t (= (rest p) port))
+                             (if listen? (ssh-wild? (first p) (Str8 downcase host))
+                               (if (str=? (first p) "*") #t (str=? (first p) host)))
+                             #f))
+        pairs))))
+
+; A forward refused, logged as OpenSSH's sshd logs it.
+(def %denied
+  (fn (_ run what)
+    (def from (%rn run %FROM))
+    (%log (Str8 append "Received request from " (first from) " port " (%num (rest from)) " to " what ", but the request was denied."))))
+
 ; A channel opened: one session a connection, its command to come by
 ; request; or, forwarding allowed, a direct-tcpip channel whose host and
 ; port are connected, the connection the channel's two ways.
@@ -925,9 +984,13 @@
       ((str=? type "direct-tcpip")
         (do (def host (ssh-get-text in))
             (def port (ssh-get-uint32 in))
-            (def fd (if (%rn run %FORWARDING) (guard (e ()) (Socket tcp-connect (%address host) port)) ()))
+            (def allowed (if (%rn run %FORWARDING) (%permitted? (%rn run %OPENS) host port #f) #f))
+            (def fd (if allowed (guard (e ()) (Socket tcp-connect (%address host) port)) ()))
             (match
               ((not (%rn run %FORWARDING)) (%refuse! c sender 1 "port forwarding is disabled"))
+              ((not allowed)
+                (do (%denied run (Str8 append "connect to host " host " port " (%num port)))
+                    (%refuse! c sender 1 "")))
               ((null? fd) (%refuse! c sender 2 (Str8 append "connect to " host ":" (%num port) " failed")))
               (#t (do (def ch (%channel! run (lit forward) sender window max))
                       (%ch! ch %FD fd)
@@ -955,7 +1018,10 @@
                                ((if (str=? address "") #t (str=? address "*")) ())
                                ((str=? address "localhost") "127.0.0.1")
                                (#t (%address address))))
-              (def fd (if (if (%rn run %REMOTE) (> port 0) #f)
+              (def allowed (if (%rn run %REMOTE) (%permitted? (%rn run %LISTENS) address port #t) #f))
+              (when (if (%rn run %REMOTE) (not allowed) #f)
+                (%denied run (Str8 append "remote forward to host " address " port " (%num port))))
+              (def fd (if (if allowed (> port 0) #f)
                         (guard (e ()) (if (null? bind) (Socket tcp-listen port) (Socket tcp-listen-on bind port)))
                         ()))
               (unless (null? fd)
@@ -1302,7 +1368,7 @@
 ; GatewayPorts, AcceptEnv and the clocks, and the grant the user's key gave.
 (def %serve-session
   (fn (_ c sock s grant)
-    (def run (Vector make 15 ()))
+    (def run (Vector make 18 ()))
     (def tcp (%get s (lit tcp)))
     (def limits (%get s (lit limits)))
     ; a write to a command gone fails rather than ending the connection
@@ -1317,6 +1383,8 @@
     (%rn! run %SUBSYSTEMS (%get s (lit subsystems)))
     (%rn! run %AGENT-OK (if (List ref 3 grant) (%get s (lit agent)) #f)) (%rn! run %AGENT ())
     (%rn! run %PTY-OK (List ref 1 grant)) (%rn! run %FORCE (first grant))
+    (%rn! run %OPENS (List ref 4 grant)) (%rn! run %LISTENS (List ref 5 grant))
+    (%rn! run %FROM (guard (e (pair "" 0)) (Socket peer sock)))
     ; the forwarded agent's socket goes however the connection ends
     (guard (e (do (%agent-gone! run) (error e)))
       ((fn (self)

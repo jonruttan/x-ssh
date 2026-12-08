@@ -543,6 +543,9 @@
               (Sys local->unix y mo da h mi s))))
       ())))
 
+; A time as YYYYMMDD[HHMM[SS]][Z] reads, as seconds since 1970, or ().
+(def ssh-keygen-time (fn (_ t) (%absolute t)))
+
 ; A 0x hexadecimal time, or a raise in ssh-keygen's words.
 (def %hex
   (fn (_ t)
@@ -733,6 +736,6 @@
       ((eq? (first what) (lit find)) (%find (a 1) (a 2)))
       (#t (%remove (a 1) (a 2))))))
 
-(provide ssh/keygen ssh-keygen-main ssh-keygen-make ssh-key-public-line ssh-key-fingerprint ssh-key-randomart
+(provide ssh/keygen ssh-keygen-main ssh-keygen-time ssh-keygen-make ssh-key-public-line ssh-key-fingerprint ssh-key-randomart
   ssh-blob-fingerprint ssh-blob-randomart
   ssh-key-openssh-text ssh-identity-openssh-text ssh-identity-make)

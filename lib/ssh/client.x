@@ -29,7 +29,7 @@
   ssh-kex-names ssh-cipher-names ssh-mac-names ssh-algorithms! ssh-zlib ssh-compression! ssh-compression)
 (import ssh/session ssh-session-run! ssh-session-control-listen ssh-disconnect!)
 (import ssh/keys ssh-key-file-sealed? ssh-key-wrong-passphrase ssh-identity-read-file ssh-pubkey-of-key-file)
-(import ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add! ssh-known-cas ssh-known-ca)
+(import ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add! ssh-known-cas ssh-known-ca ssh-known-revoked ssh-revoked-by)
 (import ssh/keygen ssh-blob-fingerprint)
 (import ssh/pubkey ssh-pubkey-blob ssh-pubkey-label ssh-pubkey-algorithms ssh-pubkey-base64 ssh-pubkey-type
   ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-cert-check ssh-pubkey-of-line)
@@ -418,6 +418,7 @@
           (pair (lit identities) (if (null? ids) (List map (fn (_ p) (pair (path p) #f)) (list "~/.ssh/id_rsa" "~/.ssh/id_ecdsa" "~/.ssh/id_ed25519")) (List map (fn (_ p) (pair (path p) #t)) ids)))
           (pair (lit known) (files "userknownhostsfile" (list "~/.ssh/known_hosts" "~/.ssh/known_hosts2")))
           (pair (lit global) (files "globalknownhostsfile" (list "/etc/ssh/ssh_known_hosts" "/etc/ssh/ssh_known_hosts2")))
+          (pair (lit revoked) (files "revokedhostkeys" (list "none")))
           (pair (lit strict) (ssh-config-choice lines "stricthostkeychecking" (list "yes" "no" "off" "ask" "accept-new") "ask"))
           (pair (lit alias) (ssh-config-one lines "hostkeyalias" ()))
           (pair (lit batch) (ssh-config-yes? lines "batchmode" #f))
@@ -495,6 +496,8 @@
                 (Str8 append "macs " (Str8 join "," (%get s (lit macs))))
                 (Str8 append "gatewayports " (yn (%get s (lit gateway)))))
           (if (str=? (%get s (lit kbdint-devices)) "") () (list (Str8 append "kbdinteractivedevices " (%get s (lit kbdint-devices)))))
+          ; as OpenSSH's -G prints it, only when given
+          (if (null? (%get s (lit revoked))) () (list (Str8 append "revokedhostkeys " (Str8 join " " (%get s (lit revoked))))))
           ; dynamic, local, then remote, as OpenSSH orders them
           (List map (fn (_ d) (Str8 append "dynamicforward " (listen (first d) (List ref 1 d)))) (%get s (lit dynamics)))
           ; OpenSSH's -G takes a local forward to a socket, which has no
@@ -615,17 +618,65 @@
           (List append (List filter front? all) (List filter (fn (_ a) (not (front? a))) all))))))
 
 ; The server's key against known_hosts under StrictHostKeyChecking,
-; before any credential is sent: #t to go on.  A host certificate whose
-; CA an @cert-authority line names for the host is checked as OpenSSH's
-; sshconnect checks it -- a host certificate, valid now, a principal
-; matching the host -- and one that is not, or whose CA no line names,
-; is taken for its plain key, as OpenSSH downgrades it, the reason it
-; failed said.
+; before any credential is sent: #t to go on.  The revocations first,
+; then a certificate or a plain key.
 (def %host-key-ok
   (fn (_ c s addr quiet tr)
     (def key (ssh-host-key c))
-    (if (not (ssh-pubkey-cert? key)) (%host-plain-ok c s addr quiet tr key)
-      (do (def host (if (null? (%get s (lit alias))) (%get s (lit hostname)) (%get s (lit alias))))
+    (match
+      ((not (%host-not-revoked c s key)) (%verification-failed))
+      ((not (ssh-pubkey-cert? key)) (%host-plain-ok c s addr quiet tr key))
+      (#t (%host-cert-ok c s addr quiet tr key)))))
+
+; The server's key against the revocations, as OpenSSH's sshconnect
+; checks them first: each RevokedHostKeys file, then the @revoked lines
+; known_hosts holds for the host -- under its port, or, on another port
+; than 22, under its name alone.  A key revoked is refused whatever
+; StrictHostKeyChecking says, OpenSSH's going on under no with
+; authentication by password and forwarding turned off not being served.
+; #t when it is not revoked.
+(def %host-not-revoked
+  (fn (_ c s key)
+    (def host (if (null? (%get s (lit alias))) (%get s (lit hostname)) (%get s (lit alias))))
+    (def port (%get s (lit port)))
+    (def name (ssh-known-name host port))
+    (def label (ssh-pubkey-label key))
+    (def fp (ssh-blob-fingerprint (ssh-pubkey-blob (ssh-pubkey-plain key))))
+    ; the first file that revokes the key or does not read: (FILE . #t or REASON)
+    (def by-file
+      ((fn (self fs)
+         (if (null? fs) ()
+           ((fn (_ r) (if (if (str? r) #t r) (pair (first fs) r) (self (rest fs)))) (ssh-revoked-by (first fs) key))))
+       (%get s (lit revoked))))
+    (def names (if (if (= port 22) #t (not (null? (%get s (lit alias))))) (list name) (list name host)))
+    (def line (if (null? by-file) (ssh-known-revoked (List append (%get s (lit known)) (%get s (lit global))) names key) ()))
+    (match
+      ((not (null? by-file))
+        (do (%log (if (str? (rest by-file))
+                    (Str8 append "Error checking host key " label " " fp " in revoked keys file " (first by-file) ": " (rest by-file))
+                    (Str8 append "Host key " label " " fp " revoked by file " (first by-file))))
+            #f))
+      ((not (null? line))
+        (do (%log (Str8 append
+              "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n"
+              "@       WARNING: REVOKED HOST KEY DETECTED!               @\n"
+              "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n"
+              "The " label " host key for " name " is marked as revoked.\n"
+              "This could mean that a stolen key is being used to\n"
+              "impersonate this host."))
+            (unless (if (str=? (%get s (lit strict)) "no") #t (str=? (%get s (lit strict)) "off"))
+              (%log (Str8 append label " host key for " name " was revoked and you have requested strict checking.")))
+            #f))
+      (#t #t))))
+
+; A host certificate against known_hosts: one whose CA an @cert-authority
+; line names for the host is checked as OpenSSH's sshconnect checks it --
+; a host certificate, valid now, a principal matching the host -- and one
+; that is not, or whose CA no line names, is taken for its plain key, as
+; OpenSSH downgrades it, the reason it failed said.
+(def %host-cert-ok
+  (fn (_ c s addr quiet tr key)
+    (do (def host (if (null? (%get s (lit alias))) (%get s (lit hostname)) (%get s (lit alias))))
           (def name (ssh-known-name host (%get s (lit port))))
           (def given ((fn (_ k) (if (null? k) () (list k))) (%known-command s name "HOSTNAME" key)))
           (def files (List append (%get s (lit known)) (%get s (lit global)) given))
@@ -638,7 +689,7 @@
                 #t)
             (do (unless (null? why) (%log why))
                 (unless (null? tr) (tr "No matching CA found. Retry with plain key"))
-                (%host-plain-ok c s addr quiet tr (ssh-pubkey-plain key))))))))
+                (%host-plain-ok c s addr quiet tr (ssh-pubkey-plain key)))))))
 
 ; A plain host key against known_hosts: a new host is recorded in the
 ; first user file when accepted; a changed key is refused whatever the

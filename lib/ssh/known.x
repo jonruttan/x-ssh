@@ -14,7 +14,9 @@
 ; middle looks like -- and none is an unknown host, recorded in the
 ; first file when the policy accepts it.  A host certificate is checked
 ; against the CA keys `@cert-authority` lines name for the host, their
-; host patterns matched as OpenSSH matches them.  Blank lines, comments and
+; host patterns matched as OpenSSH matches them; a key an `@revoked` line
+; names for the host is refused, and so is a certificate of it or by it.
+; Blank lines, comments and
 ; other @-markers are passed over; hashed names (`|1|...`) match nothing, so a
 ; host known only by its hash is unknown here.
 
@@ -23,7 +25,7 @@
 (import x/sys/file)
 (import x/sys/posix)
 (import x/codec/base64)
-(import ssh/pubkey ssh-pubkey-type ssh-pubkey-base64)
+(import ssh/pubkey ssh-pubkey-type ssh-pubkey-base64 ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-pubkey-of-line)
 (import ssh/config ssh-config-patterns?)
 
 (import x/core/doors str-byte-ref char->int str-byte-len)
@@ -119,6 +121,59 @@
     ((fn (_ e) (if (null? e) () (List drop 2 e)))
      (List find (fn (_ e) (if (str=? (first e) type) (str=? (List ref 1 e) want) #f)) (ssh-known-cas files name)))))
 
+; The `@revoked PATTERNS TYPE KEY` line naming a key for one of names, as
+; OpenSSH's check_key_not_revoked finds it -- the key itself, or for a
+; certificate its plain key or the CA that signed it: (FILE NO), or ().
+(def ssh-known-revoked
+  (fn (_ files names key)
+    (def keys (if (ssh-pubkey-cert? key) (list (ssh-pubkey-plain key) (List ref 8 (ssh-pubkey-cert key))) (list key)))
+    (def wants (List map (fn (_ k) (pair (ssh-pubkey-type k) (ssh-pubkey-base64 k))) keys))
+    ((fn (self fs)
+       (if (null? fs) ()
+         (do (def f (first fs))
+             (def hit
+               (List find
+                 (fn (_ l)
+                   (def ws (%words (rest l)))
+                   (if (if (< (List length ws) 4) #t (not (str=? (first ws) "@revoked"))) #f
+                     (if (List any? (fn (_ n) (ssh-config-patterns? (Str8 split "," (List ref 1 ws)) n)) names)
+                       (List any? (fn (_ w) (if (str=? (first w) (List ref 2 ws)) (str=? (rest w) (List ref 3 ws)) #f)) wants)
+                       #f)))
+                 (%lines f)))
+             (if (null? hit) (self (rest fs)) (list (if (pair? f) (first f) f) (first hit))))))
+     files)))
+
+; Whether a revoked-keys file, RevokedKeys' or RevokedHostKeys', names a
+; key, as OpenSSH's sshkey_check_revoked reads a file of keys a line
+; each: #t when a line holds the key, or for a certificate its plain key
+; or its CA; #f when none does; or the reason the file does not read, in
+; OpenSSH's words -- a key refused, since its revocation cannot be
+; told.  A KRL, as ssh-keygen -k writes, is not read.
+(def %key-types (list "ssh-ed25519" "ssh-rsa" "ecdsa-sha2-nistp256" "ecdsa-sha2-nistp384" "ecdsa-sha2-nistp521"))
+(def ssh-revoked-by
+  (fn (_ path key)
+    (def text (guard (e ()) (File read-all path)))
+    (def keys (if (ssh-pubkey-cert? key) (list (ssh-pubkey-plain key) (List ref 8 (ssh-pubkey-cert key))) (list key)))
+    (def wants (List map (fn (_ k) (pair (ssh-pubkey-type k) (ssh-pubkey-base64 k))) keys))
+    (match
+      ((null? text) (if (File exists? path) "Permission denied" "No such file or directory"))
+      ((if (>= (Str8 length text) 6) (str=? (Str8 sub 0 6 text) "SSHKRL") #f) "KRL files are not served")
+      (#t
+        ((fn (self ls)
+           (if (null? ls) #f
+             (do (def ws (%words (first ls)))
+                 (match
+                   ((null? ws) (self (rest ls)))
+                   ((str=? (Str8 sub 0 1 (first ws)) "#") (self (rest ls)))
+                   ; a certificate's line names no key of its own here
+                   ((not (null? (Str8 index-of "-cert-v01@openssh.com" (first ws)))) (self (rest ls)))
+                   ((if (< (List length ws) 2) #t
+                      (if (List any? (fn (_ t) (str=? t (first ws))) %key-types) (null? (ssh-pubkey-of-line (first ws) (List ref 1 ws))) #t))
+                     "invalid format")
+                   ((List any? (fn (_ w) (if (str=? (first w) (first ws)) (str=? (rest w) (List ref 1 ws)) #f)) wants) #t)
+                   (#t (self (rest ls)))))))
+         (Str8 split "\n" text))))))
+
 ; The key recorded for the name in path, its directory made if missing.
 (def ssh-known-add!
   (fn (_ path name key)
@@ -146,4 +201,4 @@
           (File write-all path body)))
     (List map first gone)))
 
-(provide ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add! ssh-known-find ssh-known-remove! ssh-known-cas ssh-known-ca)
+(provide ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add! ssh-known-find ssh-known-remove! ssh-known-cas ssh-known-ca ssh-known-revoked ssh-revoked-by)

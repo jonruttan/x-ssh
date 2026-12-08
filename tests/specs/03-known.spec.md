@@ -61,3 +61,23 @@ The 32 bytes are those of a key whose `.pub` line is
 ```
 ---
     ((("kh" 2)) () () ("kh" 2) ())
+
+## revocations
+
+### @revoked lines refuse a key for the hosts their patterns match, under any of the names asked
+
+```ssh
+(import ssh/known ssh-known-revoked)
+(import ssh/pubkey ssh-pubkey-of-line)
+(def ca (ssh-pubkey-of-line "ssh-ed25519" "AAAAC3NzaC1lZDI1NTE5AAAAIH2JR7sSPXocH71bq1ACd0NXLFVPdZNCLDc8si2nlrjn"))
+(def other (ssh-pubkey-of-line "ssh-ed25519" "AAAAC3NzaC1lZDI1NTE5AAAAINsNjiDtBHfShprPJc6AMDbvDfEqQbFk16iLbk+iw5Av"))
+(def file (pair "kh" (Str8 join "\n" (list "# a comment"
+  "h.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH2JR7sSPXocH71bq1ACd0NXLFVPdZNCLDc8si2nlrjn"
+  "@revoked *.example.com,!bad.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINsNjiDtBHfShprPJc6AMDbvDfEqQbFk16iLbk+iw5Av"
+  "@revoked h ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH2JR7sSPXocH71bq1ACd0NXLFVPdZNCLDc8si2nlrjn"))))
+(write (list (ssh-known-revoked (list file) (list "H.Example.Com") other) (ssh-known-revoked (list file) (list "bad.example.com") other)
+             (ssh-known-revoked (list file) (list "h.example.com") ca) (ssh-known-revoked (list file) (list "[h]:2222") ca)
+             (ssh-known-revoked (list file) (list "[h]:2222" "h") ca)))
+```
+---
+    (("kh" 3) () () () ("kh" 4))

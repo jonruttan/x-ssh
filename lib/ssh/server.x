@@ -54,6 +54,7 @@
   ssh-config-line ssh-config-bad ssh-config-arg ssh-config-one ssh-config-choice ssh-config-yes? ssh-config-int-or-nil
   ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-algorithms ssh-config-cidrs ssh-config-cidrs-take?)
 (import ssh/sys ssh-sys-me)
+(import ssh/known ssh-revoked-by)
 
 (import x/core/doors obj-ref obj-set! str-byte-ref char->int str-byte-len str-make ffi-dlopen ffi-dlsym ptr-call)
 (def %cvt (prim-ref (lit convert) (lit to)))
@@ -128,7 +129,7 @@
         (pair "match" "") (pair "forcecommand" "none") (pair "chrootdirectory" "none")
         (pair "authenticationmethods" "any") (pair "permitopen" "any") (pair "permitlisten" "any")
         (pair "authorizedkeyscommand" "none") (pair "authorizedprincipalsfile" "none")
-        (pair "authorizedprincipalscommand" "none") (pair "revokedkeys" "none")
+        (pair "authorizedprincipalscommand" "none")
         (pair "refuseconnection" "no") (pair "setenv" "none")))
 
 (def %port
@@ -226,6 +227,8 @@
                                           "rsa-sha2-512-cert-v01@openssh.com" "rsa-sha2-256-cert-v01@openssh.com"
                                           "ssh-ed25519" "ecdsa-sha2-nistp256" "ecdsa-sha2-nistp384" "ecdsa-sha2-nistp521" "rsa-sha2-512" "rsa-sha2-256")))
           (pair (lit user-cas) ((fn (_ p) (if (str=? (Str8 downcase p) "none") () p)) (ssh-config-one lines "trustedusercakeys" "none")))
+          (pair (lit revoked) ((fn (_ ps) (if (if (null? ps) #t (if (null? (rest ps)) (str=? (Str8 downcase (first ps)) "none") #f)) () ps))
+                               (ssh-config-first lines "revokedkeys")))
           (pair (lit empty) (ssh-config-yes? lines "permitemptypasswords" #f))
           (pair (lit root) ((fn (_ v) (if (str=? v "without-password") "prohibit-password" v))
                              (ssh-config-choice lines "permitrootlogin" (list "yes" "no" "prohibit-password" "without-password" "forced-commands-only") "prohibit-password")))
@@ -259,6 +262,7 @@
                 (Str8 append "pubkeyauthentication " (yn (%get s (lit pubkey))))
                 (Str8 append "pubkeyacceptedalgorithms " (Str8 join "," (%get s (lit pubkey-algs))))
                 (Str8 append "trustedusercakeys " (if (null? (%get s (lit user-cas))) "none" (%get s (lit user-cas))))
+                (Str8 append "revokedkeys " (if (null? (%get s (lit revoked))) "none" (Str8 join " " (%get s (lit revoked)))))
                 (Str8 append "ciphers " (Str8 join "," (%get s (lit ciphers))))
                 (Str8 append "macs " (Str8 join "," (%get s (lit macs))))
                 (Str8 append "compression " (yn (%get s (lit compression))))
@@ -418,6 +422,26 @@
               (#t
                 (do (%log-at "verbose" (Str8 append "Accepted certificate ID \"" (List ref 2 c) "\" (serial " (%num (first c)) ") signed by " ca-words " via " cas))
                     (List append (pair (first o) (rest (rest o))) (list () ()))))))))))
+
+; --- revoked keys ------------------------------------------------------------
+;
+; Whether RevokedKeys' files revoke a key, as OpenSSH's sshd checks them
+; before any other: a file naming it, or for a certificate its plain key
+; or its CA, revokes it, and so does a file that does not read; each
+; logged in OpenSSH's words.
+(def %revoked?
+  (fn (_ s key)
+    (def label (ssh-pubkey-label key))
+    (def fp (ssh-blob-fingerprint (ssh-pubkey-blob (ssh-pubkey-plain key))))
+    ((fn (self fs)
+       (if (null? fs) #f
+         ((fn (_ r)
+            (match
+              ((str? r) (do (%log-at "error" (Str8 append "Error checking authentication key " label " " fp " in revoked keys file " (first fs) ": " r)) #t))
+              (r (do (%log-at "error" (Str8 append "Authentication key " label " " fp " revoked by file " (first fs))) #t))
+              (#t (self (rest fs)))))
+          (ssh-revoked-by (first fs) key))))
+     (%get s (lit revoked)))))
 
 ; --- authorized_keys options -----------------------------------------------
 ;
@@ -757,9 +781,9 @@
                            (List any? (fn (_ a) (str=? a alg)) (%get s (lit pubkey-algs)))
                            #f)
                          #f)
-                     ; a certificate by TrustedUserCAKeys, then by a cert-authority line
-                     ((fn (_ ip) ((fn (_ g) (if (null? g) (%key-grant s key user ip) g)) (if cert? (%cert-grant s key user ip) ())))
-                      (first (Str8 split " " from)))
+                     ; not revoked; then a certificate by TrustedUserCAKeys, then by a cert-authority line
+                     (if (%revoked? s key) () ((fn (_ ip) ((fn (_ g) (if (null? g) (%key-grant s key user ip) g)) (if cert? (%cert-grant s key user ip) ())))
+                      (first (Str8 split " " from))))
                      ())
                    ()))
                (match

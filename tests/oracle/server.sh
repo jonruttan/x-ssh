@@ -86,7 +86,9 @@ xcertpid=
 ocertpid=
 xakpid=
 oakpid=
-trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill_tree $xakpid; kill $bgpid ${ocertpid:-} ${oakpid:-} 2>/dev/null; rm -rf "$fx"' EXIT
+xrkpid=
+orkpid=
+trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill_tree $xakpid; kill_tree $xrkpid; kill $bgpid ${ocertpid:-} ${oakpid:-} ${orkpid:-} 2>/dev/null; rm -rf "$fx"' EXIT
 "$db/dropbearkey" -t ed25519 -f "$fx/hostkey" > /dev/null 2>&1
 "$db/dropbearkey" -t ed25519 -f "$fx/dbkey" > /dev/null 2>&1
 ssh-keygen -q -t ed25519 -N '' -C x-ssh-server -f "$fx/osshkey"
@@ -720,6 +722,70 @@ else
 fi
 kill_tree $xakpid
 kill $oakpid 2>/dev/null
+
+# revoked keys: an x-ssh server and OpenSSH's sshd with one RevokedKeys
+# file, written afresh for each case, a key in authorized_keys and a
+# certificate by the user CA; each case run by OpenSSH's client against
+# both, the output, the status and the log's key lines compared
+mkdir -p "$fx/rk"
+ssh-keygen -q -t ed25519 -N '' -C rk -f "$fx/rk/plain"
+ssh-keygen -q -t ed25519 -N '' -C rkc -f "$fx/rk/cert"
+ssh-keygen -q -s "$fx/uca" -I rkc -n "$user" "$fx/rk/cert.pub"
+cp "$fx/rk/plain.pub" "$fx/rk/keys"
+rkx=$((port + 45))
+rko=$((port + 46))
+"$X" -l ssh -- sshd -D -e -f /dev/null -h "$fx/certhost" -p "$rkx" -o ListenAddress=127.0.0.1 -o PidFile=none \
+	-o AuthorizedKeysFile="$fx/rk/keys" -o TrustedUserCAKeys="$fx/uca.pub" -o RevokedKeys="$fx/rk/list" \
+	-o PasswordAuthentication=no -o LogLevel=VERBOSE > "$fx/xrk.log" 2>&1 &
+xrkpid=$!
+printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s/certhost\nAuthorizedKeysFile %s/rk/keys\nTrustedUserCAKeys %s/uca.pub\nRevokedKeys %s/rk/list\nPidFile none\nUsePAM no\nStrictModes no\nPerSourcePenalties no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel VERBOSE\n' \
+	"$rko" "$fx" "$fx" "$fx" "$fx" > "$fx/ork_config"
+/usr/sbin/sshd -D -e -f "$fx/ork_config" > "$fx/ork.log" 2>&1 &
+orkpid=$!
+started "$fx/xrk.log" "$rkx"
+started "$fx/ork.log" "$rko"
+rklines() {
+	tail -n "+$2" "$1" | tr -d '\r' \
+		| grep -E 'Accepted (key|certificate|publickey)|revoked by file|in revoked keys file' \
+		| sed 's/ port [0-9]*//'
+}
+# NAME|the list's lines, from files' public lines or text|the identity
+rkcases="none listed|$fx/oca.pub|plain
+the key listed|$fx/rk/plain.pub|plain
+another listed, the certificate in|$fx/rk/plain.pub|cert
+the certificate's key listed|$fx/rk/cert.pub|cert
+the certificate's CA listed|$fx/uca.pub|cert
+the list missing|-|plain
+a line not a key|!not a key|plain"
+while IFS='|' read -r name list id; do
+	case $list in
+		-) rm -f "$fx/rk/list" ;;
+		!*) printf '# revoked\n%s\n' "${list#!}" > "$fx/rk/list" ;;
+		*) { echo '# revoked'; cut -d' ' -f1-2 "$list"; } > "$fx/rk/list" ;;
+	esac
+	xl=$(($(wc -l < "$fx/xrk.log") + 1)); ol=$(($(wc -l < "$fx/ork.log") + 1))
+	xo=$(akrun "$rkx" "127.0.0.1 echo in" "$fx/rk/$id"); oo=$(akrun "$rko" "127.0.0.1 echo in" "$fx/rk/$id")
+	sleep 1
+	xg=$(rklines "$fx/xrk.log" "$xl" | sed "s|$fx|FX|g"); og=$(rklines "$fx/ork.log" "$ol" | sed "s|$fx|FX|g")
+	if [ "$xo" = "$oo" ] && [ "$xg" = "$og" ]; then
+		echo "ok: revoked keys -- $name: $(printf '%s' "$xo" | tr '\n' ' ') ($(printf '%s\n' "$xg" | grep -c .) log lines alike)"
+	else
+		printf 'x-ssh:\n%s\n%s\nOpenSSH:\n%s\n%s\n' "$xo" "$xg" "$oo" "$og" > "$fx/client.err"
+		fail "revoked keys: $name"
+	fi
+done <<CASES
+$rkcases
+CASES
+# a KRL, which x-ssh does not read, refuses every key
+ssh-keygen -q -k -f "$fx/rk/list" "$fx/oca.pub"
+xo=$(akrun "$rkx" "127.0.0.1 echo in" "$fx/rk/plain")
+if [ "$(printf %s "$xo" | tail -1)" = "status 255" ] && grep -q 'in revoked keys file .*: KRL files are not served' "$fx/xrk.log"; then
+	echo "ok: revoked keys -- a KRL, not read, refuses every key"
+else
+	fail "revoked keys: a KRL let the key in: $xo"
+fi
+kill_tree $xrkpid
+kill $orkpid 2>/dev/null
 
 # ssh-keygen -s: x-ssh's and OpenSSH's sign the same keys with the same
 # arguments, under one time zone: what each says, its status, and what

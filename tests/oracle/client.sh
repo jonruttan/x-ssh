@@ -16,6 +16,8 @@
 #   hosts    a host not in known_hosts refused in batch mode and under
 #            StrictHostKeyChecking yes, a host whose key has changed
 #            refused, each status 255 before authentication
+#   revoked  a host key an @revoked line or a RevokedHostKeys file
+#            names, x-ssh's client and OpenSSH's saying the same
 #   input    200000 random bytes on the client's standard input, past
 #            Dropbear's 24 KB window, through `cksum` on the far side
 #   ciphers  AES-CTR with HMAC-SHA2-256 (Dropbear builds without -512 by
@@ -139,6 +141,56 @@ if [ "$status" = 255 ] && grep -q 'REMOTE HOST IDENTIFICATION HAS CHANGED' "$fx/
 	echo "ok: hosts -- a changed key is refused, whatever the policy"
 else
 	fail "hosts: a changed key gave status $status"
+fi
+
+# revoked: the Dropbear's key refused by an @revoked line or a
+# RevokedHostKeys file, x-ssh's client and OpenSSH's run with the same
+# known_hosts and options: what each says, ports and the post-quantum
+# warning aside, and its status
+hk=$(cut -d' ' -f1-2 "$fx/hostkey.pub")
+other=$(cut -d' ' -f1-2 "$fx/userkey.pub")
+mkdir -p "$fx/rev"
+printf '%s\n' "$other" > "$fx/rev/other.list"
+printf '%s\n' "$hk" > "$fx/rev/host.list"
+printf '# a comment\n\nnot a key\n' > "$fx/rev/bad.list"
+# NAME|known_hosts lines, %s the host key|ssh's options
+revcases="@revoked for the host and port|[127.0.0.1]:$port %s;@revoked [127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes
+@revoked by a pattern|[127.0.0.1]:$port %s;@revoked [127.0.0.*]:*,!other %s|-o StrictHostKeyChecking=accept-new
+@revoked for another host|[127.0.0.1]:$port %s;@revoked other %s|-o StrictHostKeyChecking=yes
+RevokedHostKeys naming the key|[127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes -o RevokedHostKeys=$fx/rev/host.list
+RevokedHostKeys naming another|[127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes -o RevokedHostKeys=$fx/rev/other.list
+RevokedHostKeys missing|[127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes -o RevokedHostKeys=$fx/rev/missing.list
+RevokedHostKeys not reading|[127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes -o RevokedHostKeys=$fx/rev/bad.list"
+while IFS='|' read -r name lines opts; do
+	printf '%s\n' "$lines" | tr ';' '\n' | while IFS= read -r l; do printf "$l\n" "$hk"; done > "$fx/rev/known_hosts"
+	for who in x o; do
+		if [ $who = x ]; then cl="$X -l ssh -- ssh"; else cl=ssh; fi
+		# shellcheck disable=SC2086
+		HOME="$fx/nobody" $cl -F none -o BatchMode=yes -o UserKnownHostsFile="$fx/rev/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+			-o IdentitiesOnly=yes -o IdentityAgent=none $opts -p "$port" -i "$fx/userkey" -l "$user" 127.0.0.1 'echo in' < /dev/null > "$fx/rev/$who.out" 2>&1
+		echo "status $?" >> "$fx/rev/$who.out"
+		tr -d '\r' < "$fx/rev/$who.out" | grep -v '^\*\*' | sed "s/:$port/:PORT/g" > "$fx/rev/$who.said"
+	done
+	if cmp -s "$fx/rev/x.said" "$fx/rev/o.said"; then
+		echo "ok: revoked -- $name: $(grep -c . "$fx/rev/x.said") lines alike, $(tail -1 "$fx/rev/x.said")"
+	else
+		{ echo "x-ssh:"; cat "$fx/rev/x.said"; echo "OpenSSH:"; cat "$fx/rev/o.said"; } > "$fx/client.err"
+		fail "revoked: $name"
+	fi
+done <<CASES
+$revcases
+CASES
+# an @revoked line without a port refuses the host on any port, as
+# OpenSSH has since 2026-10-30 (upstream d62150ded3), after the 10.5p1
+# here, which takes the key
+printf '[127.0.0.1]:%s %s\n@revoked 127.0.0.1 %s\n' "$port" "$hk" "$hk" > "$fx/rev/known_hosts"
+HOME="$fx/nobody" "$X" -l ssh -- ssh -F none -o BatchMode=yes -o UserKnownHostsFile="$fx/rev/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+	-o StrictHostKeyChecking=yes -p "$port" -i "$fx/userkey" -l "$user" 127.0.0.1 'echo in' < /dev/null > "$fx/client.err" 2>&1
+status=$?
+if [ $status = 255 ] && grep -q "The ED25519 host key for \[127.0.0.1\]:$port is marked as revoked." "$fx/client.err"; then
+	echo "ok: revoked -- @revoked for the host on any port refuses it, as OpenSSH since 2026-10-30"
+else
+	fail "revoked: @revoked without a port gave status $status"
 fi
 
 # input

@@ -107,7 +107,9 @@ nistp521), for host keys and user keys, at either end.
   (yes for IdentityAgent's socket, or a socket of its own),
   StrictHostKeyChecking,
   UserKnownHostsFile,
-  GlobalKnownHostsFile, HostKeyAlias, BatchMode,
+  GlobalKnownHostsFile, RevokedHostKeys (files of public keys, a line
+  each; a KRL is not read, and refuses every host key), HostKeyAlias,
+  BatchMode,
   KbdInteractiveAuthentication (ChallengeResponseAuthentication its old
   name), KbdInteractiveDevices, PasswordAuthentication,
   PubkeyAuthentication, NumberOfPasswordPrompts, LocalForward,
@@ -123,7 +125,9 @@ nistp521), for host keys and user keys, at either end.
   exchange and once the server's key is in, its output read as
   known_hosts lines).  A new
   host is asked about at the terminal under StrictHostKeyChecking ask,
-  as OpenSSH asks; a changed key is always refused.  A host certificate
+  as OpenSSH asks; a changed key is always refused, and so is a key an
+  `@revoked` line names for the host, or a RevokedHostKeys file names,
+  each in OpenSSH's words.  A host certificate
   is taken when an `@cert-authority` line names its CA for the host and
   it is a host certificate, valid now, with a principal matching the
   host; otherwise its plain key is checked, as OpenSSH checks it.  A password is asked
@@ -155,7 +159,10 @@ nistp521), for host keys and user keys, at either end.
   lets no one in), TrustedUserCAKeys (a user certificate its CA signed
   lets its user in when a principal is the user's name, as OpenSSH's sshd checks it, its force-command, source-address and
   permit-pty, -port-forwarding and -agent-forwarding extensions held to,
-  each refusal logged in OpenSSH's words), PubkeyAcceptedAlgorithms,
+  each refusal logged in OpenSSH's words), RevokedKeys (files of public
+  keys, a line each: a key named, or a certificate whose key or CA is,
+  is refused, logged as OpenSSH logs it; a KRL is not read, and refuses
+  every key), PubkeyAcceptedAlgorithms,
   HostKeyAlgorithms,
   Ciphers, MACs, Compression (yes, delayed or no),
   PasswordAuthentication (checked against
@@ -286,7 +293,7 @@ container or x-os; where a connection has to be relied on, use OpenSSH.
 - **Random bytes** are read from `/dev/urandom`.
 - **Not served:**
   AuthorizedPrincipalsFile and AuthorizedPrincipalsCommand, certificates held by
-  x-ssh's ssh-agent, @revoked lines, security-key (`sk-`) key types,
+  x-ssh's ssh-agent, KRLs (ssh-keygen -k), security-key (`sk-`) key types,
   hostbased and GSSAPI authentication, keyboard-interactive at the
   server (OpenSSH's serves it only through PAM or BSD auth),
   IPv6, and a proxy client's agent forwarding, which

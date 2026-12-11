@@ -81,3 +81,41 @@ The 32 bytes are those of a key whose `.pub` line is
 ```
 ---
     (("kh" 3) () () () ("kh" 4))
+
+## key revocation lists
+
+### a KRL OpenSSH's ssh-keygen wrote reads, revokes the keys OpenSSH's says it does, and writes again byte for byte
+
+```ssh
+(import ssh/krl ssh-krl-unhex ssh-krl-read ssh-krl-bytes ssh-krl-revokes?)
+(import ssh/pubkey ssh-pubkey-of-line)
+(import x/codec/sha256)
+(def ca (ssh-pubkey-of-line "ssh-ed25519" "AAAAC3NzaC1lZDI1NTE5AAAAIDiNDIi4bGiNgczGgtQ7FXn6A8qIevq0mx7wQZEEozOG"))
+(def one (ssh-pubkey-of-line "ssh-ed25519" "AAAAC3NzaC1lZDI1NTE5AAAAIP81OSviWAH/36kGJGzSaKDVgBa0RN2/gMSASS6WyyhU"))
+(def two (ssh-pubkey-of-line "ssh-ed25519" "AAAAC3NzaC1lZDI1NTE5AAAAIIBbGVf6m2iNS9+mYA7ZsH9srFArVXvW4UY2op8kMvxT"))
+(def cert (ssh-pubkey-of-line "ssh-ed25519-cert-v01@openssh.com" "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIHFhDn6fLYxEbA4HL7nK4qLO09P16VwUBJs/dggq7XLfAAAAIP81OSviWAH/36kGJGzSaKDVgBa0RN2/gMSASS6WyyhUAAAAAAAAAAUAAAABAAAAA2lkQQAAAAAAAAAAAAAAAP//////////AAAAAAAAAIIAAAAVcGVybWl0LVgxMS1mb3J3YXJkaW5nAAAAAAAAABdwZXJtaXQtYWdlbnQtZm9yd2FyZGluZwAAAAAAAAAWcGVybWl0LXBvcnQtZm9yd2FyZGluZwAAAAAAAAAKcGVybWl0LXB0eQAAAAAAAAAOcGVybWl0LXVzZXItcmMAAAAAAAAAAAAAADMAAAALc3NoLWVkMjU1MTkAAAAgOI0MiLhsaI2BzMaC1DsVefoDyoh6+rSbHvBBkQSjM4YAAABTAAAAC3NzaC1lZDI1NTE5AAAAQNwvdFQ+ZIVsP5fDJS+ROrI6ejMVJv1IOWFa88brY5Wy4WB/VwHARe5agHIDOhG1Ks3DbVmvVhfaoboRXm7b8g0="))
+(def b (ssh-krl-unhex "5353484b524c0a00000000010000000000000009000000006b1b80dd00000000000000000000000000000000010000005e000000330000000b7373682d6564323535313900000020388d0c88b86c688d81ccc682d43b1579fa03ca887afab49b1ef0419104a333860000000022000000120000000000000003000000063fffe000029f2300000007000000036964420200000037000000330000000b7373682d6564323535313900000020805b1957fa9b688d4bdfa6600ed9b07f6cac502b557bd6e14636a29f2432fc53"))
+(def krl (ssh-krl-read (first b) (rest b)))
+(def again (ssh-krl-bytes krl 0))
+(write (list (first krl) (List map rest (List ref 3 krl)) (List map (fn (_ k) (ssh-krl-revokes? krl k)) (list one two cert ca))
+             (= (rest again) (rest b)) (str=? (Sha256 hex-n (first again) (rest again)) (Sha256 hex-n (first b) (rest b)))))
+```
+---
+    (9 ((((3 . 7) (10 . 10) (12 . 12) (32 . 48)) ("idB"))) (#f #t #t #f) #t #t)
+
+### serials revoked join where they meet or touch; key ids keep their order; a KRL that does not read says why, in OpenSSH's words
+
+```ssh
+(import ssh/krl ssh-krl-new ssh-krl-revoke-serials ssh-krl-revoke-id ssh-krl-read ssh-krl-unhex)
+(def k (List fold (fn (_ k r) (ssh-krl-revoke-serials k "" (first r) (rest r))) (ssh-krl-new)
+         (list (pair 10 12) (pair 1 1) (pair 13 20) (pair 5 6) (pair 2 3) (pair 30 40) (pair 35 36))))
+(def k2 (List fold (fn (_ k i) (ssh-krl-revoke-id k "" i)) k (list "carol" "alice" "bob" "alice")))
+(def read (fn (_ h) ((fn (_ b) (ssh-krl-read (first b) (rest b))) (ssh-krl-unhex h))))
+(write (list (List map rest (List ref 3 k2))
+             (read "5353484b524c0a00000000")
+             (read "5353484b524c0a0000000002")
+             (read "5353484b524c0b0000000001")
+             (read "5353484b524c0a000000000100000000000000000000000000000000000000000000000000000000000000000000000000")))
+```
+---
+    (((((1 . 3) (5 . 6) (10 . 20) (30 . 40)) ("alice" "bob" "carol"))) "incomplete message" "invalid format" "KRL file has invalid magic number" "invalid format")

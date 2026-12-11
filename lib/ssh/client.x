@@ -29,7 +29,7 @@
   ssh-kex-names ssh-cipher-names ssh-mac-names ssh-algorithms! ssh-zlib ssh-compression! ssh-compression)
 (import ssh/session ssh-session-run! ssh-session-control-listen ssh-disconnect!)
 (import ssh/keys ssh-key-file-sealed? ssh-key-wrong-passphrase ssh-identity-read-file ssh-pubkey-of-key-file)
-(import ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add! ssh-known-cas ssh-known-ca ssh-known-revoked ssh-revoked-by)
+(import ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add! ssh-known-cas ssh-known-ca ssh-known-revoked ssh-revoked-by ssh-revoked-why)
 (import ssh/keygen ssh-blob-fingerprint)
 (import ssh/pubkey ssh-pubkey-blob ssh-pubkey-label ssh-pubkey-algorithms ssh-pubkey-base64 ssh-pubkey-type
   ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-cert-check ssh-pubkey-of-line)
@@ -652,7 +652,8 @@
     (def line (if (null? by-file) (ssh-known-revoked (List append (%get s (lit known)) (%get s (lit global))) names key) ()))
     (match
       ((not (null? by-file))
-        (do (%log (if (str? (rest by-file))
+        (do (when (str? (rest by-file)) ((fn (_ w) (unless (null? w) (%log w))) (ssh-revoked-why (first by-file))))
+            (%log (if (str? (rest by-file))
                     (Str8 append "Error checking host key " label " " fp " in revoked keys file " (first by-file) ": " (rest by-file))
                     (Str8 append "Host key " label " " fp " revoked by file " (first by-file))))
             #f))

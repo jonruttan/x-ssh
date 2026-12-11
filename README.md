@@ -108,7 +108,7 @@ nistp521), for host keys and user keys, at either end.
   StrictHostKeyChecking,
   UserKnownHostsFile,
   GlobalKnownHostsFile, RevokedHostKeys (files of public keys, a line
-  each; a KRL is not read, and refuses every host key), HostKeyAlias,
+  each, or KRLs), HostKeyAlias,
   BatchMode,
   KbdInteractiveAuthentication (ChallengeResponseAuthentication its old
   name), KbdInteractiveDevices, PasswordAuthentication,
@@ -161,8 +161,8 @@ nistp521), for host keys and user keys, at either end.
   permit-pty, -port-forwarding and -agent-forwarding extensions held to,
   each refusal logged in OpenSSH's words), RevokedKeys (files of public
   keys, a line each: a key named, or a certificate whose key or CA is,
-  is refused, logged as OpenSSH logs it; a KRL is not read, and refuses
-  every key), PubkeyAcceptedAlgorithms,
+  is refused, logged as OpenSSH logs it; or KRLs, which revoke keys,
+  their hashes, and certificates by serial or key id), PubkeyAcceptedAlgorithms,
   HostKeyAlgorithms,
   Ciphers, MACs, Compression (yes, delayed or no),
   PasswordAuthentication (checked against
@@ -204,7 +204,11 @@ nistp521), for host keys and user keys, at either end.
   or a host one under `-h`, with `-I`'s key id, `-n`'s principals, `-V`'s
   validity (`from:to` or `+span`, each side relative, absolute in the
   local zone or UTC, `always` or `forever`), `-z`'s serial (`+N` counting
-  up) and `-O`'s options, refusals in its words.
+  up) and `-O`'s options, refusals in its words; `-k -f KRL` writes a
+  key revocation list byte for byte as OpenSSH's does from files of keys
+  and KRL specifications (`serial:`, `id:`, `key:`, `sha1:`, `sha256:`,
+  `hash:`), `-s` the CA or `none`, `-z` its version, `-C` its comment, `-u`
+  adding to it; `-Q -f KRL` checks keys against one, `-l` printing it.
 - `scp`: files to and from a host, over SFTP by default, as OpenSSH's
   scp (`-s`), or in the original protocol (`-O`).  As the client it
   spawns the ssh program (`-S`, default `ssh`) with OpenSSH's options and
@@ -293,7 +297,7 @@ container or x-os; where a connection has to be relied on, use OpenSSH.
 - **Random bytes** are read from `/dev/urandom`.
 - **Not served:**
   AuthorizedPrincipalsFile and AuthorizedPrincipalsCommand, certificates held by
-  x-ssh's ssh-agent, KRLs (ssh-keygen -k), security-key (`sk-`) key types,
+  x-ssh's ssh-agent, security-key (`sk-`) key types,
   hostbased and GSSAPI authentication, keyboard-interactive at the
   server (OpenSSH's serves it only through PAM or BSD auth),
   IPv6, and a proxy client's agent forwarding, which
@@ -331,6 +335,7 @@ tables, and rows that `make card` runs, none of which needs a server.
     lib/ssh/pubkey.x      public keys and their signatures
     lib/ssh/ask.x         secrets asked at the terminal or of SSH_ASKPASS
     lib/ssh/known.x       known_hosts
+    lib/ssh/krl.x         key revocation lists, OpenSSH's KRLs
     lib/ssh/keygen.x      ssh-keygen
     lib/ssh/scp.x         scp, either end
     lib/ssh/sftp.x        SFTP, the server's end

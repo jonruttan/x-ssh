@@ -15,7 +15,8 @@
 ; randomart; print a key file's public line (-y) or fingerprint (-l);
 ; rewrite one under a new passphrase or none (-p), which turns a
 ; Dropbear key file into OpenSSH's; make the host keys a server wants
-; (-A); and find or remove a host in known_hosts (-F, -R).
+; (-A); find or remove a host in known_hosts (-F, -R); and write a key
+; revocation list, or check keys against one (-k, -Q).
 
 (module ssh/keygen)
 
@@ -30,6 +31,8 @@
 (import x/codec/bcrypt)
 (import x/codec/ecdsa)
 (import x/codec/rsa)
+(import ssh/krl ssh-krl-new ssh-krl-file ssh-krl-read ssh-krl-why ssh-krl-bytes ssh-krl-revokes? ssh-krl-revoke-serials ssh-krl-revoke-id
+  ssh-krl-revoke-hash ssh-krl-revoke-key ssh-krl-hex ssh-krl-sha1 ssh-krl-sha256 ssh-krl-unhex)
 (import ssh/bytes ssh-out ssh-put-byte ssh-put-text ssh-put-string ssh-put-uint32 ssh-put-bytes ssh-put-mpint ssh-out-run
   ssh-in ssh-get-uint32 ssh-get-string ssh-get-text ssh-copy)
 (import ssh/transport ssh-random)
@@ -722,6 +725,250 @@
               first-serial files)
             0)))))
 
+; --- key revocation lists: -k, -Q ------------------------------------------
+;
+; What OpenSSH's ssh-keygen does with a KRL: -k writes one -- -u adds to
+; the one there -- from files of keys and of its KRL specification's
+; lines, -s naming the CA serials and key ids are revoked under ("none"
+; for any CA), -z its version and -C its comment; -Q checks keys against
+; one, and -l prints it first as a specification.  Each refusal is
+; OpenSSH's, in its words.
+
+(def %load-krl
+  (fn (_ path)
+    (def f (ssh-krl-file path))
+    (if (str? f) (%die (Str8 append "Unable to load KRL " path ": " f))
+      ((fn (_ k)
+         (if (not (str? k)) k
+           (do ((fn (_ w) (unless (null? w) (%say 2 (Str8 append w "\r\n")))) (ssh-krl-why (first f) (rest f)))
+               (%die (Str8 append "Invalid KRL file " path ": " k)))))
+       (ssh-krl-read (first f) (rest f))))))
+
+(def %code (fn (_ t i) (char->int (str-byte-ref t i))))
+(def %blank? (fn (_ c) (if (= c 32) #t (= c 9))))
+
+(def %skip-blank
+  (fn (_ t) ((fn (self i) (if (if (< i (Str8 length t)) (%blank? (%code t i)) #f) (self (+ i 1)) (%after i t))) 0)))
+
+(def %words-of
+  (fn (_ t)
+    (List filter (fn (_ w) (> (Str8 length w) 0))
+      (List fold (fn (_ acc w) (List append acc (Str8 split "\t" w))) () (Str8 split " " t)))))
+
+; A specification line as update_krl_from_file trims it: blanks off both
+; ends, and a comment -- a # that starts the line or follows a blank --
+; taken off.
+(def %spec-line
+  (fn (_ line)
+    (def t (%skip-blank line))
+    (def n (Str8 length t))
+    ((fn (self i r)
+       (match
+         ((= i n) (if (null? r) t (Str8 sub 0 r t)))
+         ((if (= (%code t i) 35) (if (= i 0) #t (not (null? r))) #f) (Str8 sub 0 (if (null? r) i r) t))
+         ((if (%blank? (%code t i)) #t (= (%code t i) 13)) (self (+ i 1) (if (null? r) i r)))
+         (#t (self (+ i 1) ()))))
+     0 ())))
+
+; strtoull's number at the start of t, base 0 -- 0x hexadecimal, a
+; leading 0 octal, else decimal -- as (VALUE . END), END where the digits
+; stopped.
+(def %strtoull
+  (fn (_ t)
+    (def n (Str8 length t))
+    (def digit
+      (fn (_ c base)
+        (def v (match ((if (>= c 48) (<= c 57) #f) (- c 48)) ((if (>= c 97) (<= c 102) #f) (- c 87))
+                      ((if (>= c 65) (<= c 70) #f) (- c 55)) (#t 99)))
+        (if (< v base) v ())))
+    (def hex? (if (> n 2) (if (= (%code t 0) 48) (if (if (= (%code t 1) 120) #t (= (%code t 1) 88)) (not (null? (digit (%code t 2) 16))) #f) #f) #f))
+    (def base (if hex? 16 (if (if (> n 0) (= (%code t 0) 48) #f) 8 10)))
+    ((fn (self i v)
+       ((fn (_ d) (if (null? d) (pair v i) (self (+ i 1) (+ (* v base) d)))) (if (< i n) (digit (%code t i) base) ())))
+     (if hex? 2 0) 0)))
+
+; serial: N or N-M under the CA.
+(def %serial-line
+  (fn (_ krl ca cp at)
+    (def bad (fn (_ t) (%die (Str8 append at "invalid serial \"" t "\""))))
+    (def n (Str8 length cp))
+    (def a (%strtoull cp))
+    (when (if (= n 0) #t (if (< (rest a) n) (not (= (%code cp (rest a)) 45)) #f)) (bad cp))
+    (def hi
+      (if (= (rest a) n) (first a)
+        (do (def t (%after (+ (rest a) 1) cp))
+            (def b (%strtoull t))
+            (when (if (= (Str8 length t) 0) #t (< (rest b) (Str8 length t))) (bad t))
+            (unless (< (first a) (first b))
+              (%die (Str8 append at "invalid serial range " (%num (first a)) ":" (%num (first b)))))
+            (first b))))
+    (when (= (first a) 0) (%die "update_krl_from_file: revoke serial failed"))
+    (ssh-krl-revoke-serials krl ca (first a) hi)))
+
+; hash: SHA256:BASE64, a fingerprint as ssh-keygen -l prints it.
+(def %hash-line
+  (fn (_ cp at)
+    (unless (if (>= (Str8 length cp) 7) (str=? (Str8 sub 0 7 cp) "SHA256:") #f) (%die (Str8 append at "unsupported hash algorithm")))
+    (def b64 (%after 7 cp))
+    (def bs (guard (e (lit bad)) (Base64 decode-bytes (Str8 append b64 (Str8 repeat (& (- 4 (& (Str8 length b64) 3)) 3) "=")))))
+    (when (eq? bs (lit bad)) (%die (Str8 append at "decode hash failed: invalid format")))
+    (unless (= (List length bs) 32) (%die "update_krl_from_file: revoke key failed: invalid format"))
+    (Hex encode-bytes bs)))
+
+; A file of keys or specification lines added to the KRL, as
+; update_krl_from_file adds it: serial: and id: under the CA, hash:, and
+; a key -- after key:, sha1: or sha256:, or alone -- revoked whole, by
+; its hash, or as -k revokes a key it is given.
+(def %krl-file
+  (fn (_ krl path ca)
+    (def text (guard (e ()) (File read-all path)))
+    (when (null? text)
+      (%die (Str8 append "fopen " path ": " (if (File exists? path) "Permission denied" "No such file or directory"))))
+    (def lines (Str8 split "\n" text))
+    (def need-ca
+      (fn (_ what) (when (null? ca) (%die (Str8 append "revoking certificates by " what " requires specification of a CA key")))))
+    (List fold
+      (fn (_ k i)
+        (def cp (%spec-line (List ref i lines)))
+        (def at (Str8 append path ":" (%num (+ i 1)) ": "))
+        (def after (fn (_ n) (%skip-blank (%after n cp))))
+        (match
+          ((= (Str8 length cp) 0) k)
+          ((%prefix-ci? "serial:" cp) (do (need-ca "serial number") (%serial-line k ca (after 7) at)))
+          ((%prefix-ci? "id:" cp) (do (need-ca "key ID") (ssh-krl-revoke-id k ca (after 3))))
+          ((%prefix-ci? "hash:" cp) (ssh-krl-revoke-hash k 6 (%hash-line (after 5) at)))
+          (#t
+            (do (def how (match ((%prefix-ci? "key:" cp) (pair 4 4)) ((%prefix-ci? "sha1:" cp) (pair 5 5))
+                                ((%prefix-ci? "sha256:" cp) (pair 6 7)) (#t (pair 0 0))))
+                (def ws (%words-of (after (rest how))))
+                (def key (if (< (List length ws) 2) () (ssh-pubkey-of-line (first ws) (List ref 1 ws))))
+                (when (null? key) (%die (Str8 append at "invalid key: invalid format")))
+                (match ((= (first how) 4) (ssh-krl-revoke-hash k 4 (ssh-krl-hex key)))
+                       ((= (first how) 5) (ssh-krl-revoke-hash k 5 (ssh-krl-sha1 key)))
+                       ((= (first how) 6) (ssh-krl-revoke-hash k 6 (ssh-krl-sha256 key)))
+                       (#t (ssh-krl-revoke-key k key)))))))
+      krl (List range 0 (List length lines)))))
+
+; bytes (BUF . LEN) written to path, made or truncated, mode 0644.
+(def %write-bytes
+  (fn (_ path r)
+    (def fd (guard (e -1) (File open path (list (lit wronly) (lit creat) (lit trunc)) 420)))
+    (if (< fd 0) #f
+      (do (def n (File write fd (first r) (rest r)))
+          (File close fd)
+          (= n (rest r))))))
+
+; -k: the KRL written, as above; the exit status.
+(def %gen-krl
+  (fn (_ out update ca-path version comment quiet files)
+    (guard (e (%fatal (e msg)))
+      (when (null? out) (%die "KRL generation requires an output file"))
+      (when (if update (not (File exists? out)) #f) (%die (Str8 append "KRL \"" out "\" does not exist")))
+      (def v (if (null? version) 0
+               ((fn (_ t) ((fn (_ n) (if (null? n) (%die (Str8 append "Invalid serial number \"" t "\"")) n)) (%int t)))
+                (if (if (> (Str8 length version) 0) (= (%code version 0) 43) #f) (%after 1 version) version))))
+      (def ca
+        (match
+          ((null? ca-path) ())
+          ((str=? (Str8 downcase ca-path) "none") "")
+          (#t (do (def k ((fn (_ k) (if (if (pair? k) (not (%wrong k)) #f) k (%read-key (Str8 append ca-path ".pub") ()))) (%read-key ca-path ())))
+                  (when (if (null? k) #t (%wrong k))
+                    (%die (Str8 append "Cannot load CA public key " ca-path ": "
+                                       (if (File exists? ca-path) "invalid format" "No such file or directory"))))
+                  (when (ssh-pubkey-cert? (List ref 1 k)) (%die (Str8 append ca-path " is a certificate and cannot be used as a CA key")))
+                  (ssh-krl-hex (List ref 1 k))))))
+      (def base (if update (%load-krl out) (ssh-krl-new)))
+      (def k1 (if (= v 0) base (List append (list v) (rest base))))
+      (def k2 (if (null? comment) k1 (List append (list (first k1) (List ref 1 k1) comment) (List drop 3 k1))))
+      (def krl (List fold (fn (_ k f) (%krl-file k f ca)) k2 files))
+      (unless (%write-bytes out (ssh-krl-bytes krl (Sys now))) (%die (Str8 append "write " out ": Permission denied")))
+      ; what -k says of each file, held as OpenSSH's buffered standard output
+      ; holds it: lost when a refusal ends the run
+      (unless quiet (List for-each (fn (_ f) (%say 1 (Str8 append "Revoking from " f "\n"))) files))
+      0)))
+
+; A time as krl.c's format_timestamp spells it: YYYYMMDDTHHMMSS, local.
+(def %stamp
+  (fn (_ secs)
+    (def d (Date local secs))
+    (def g (fn (_ k) (rest (List find (fn (_ p) (eq? (first p) k)) d))))
+    (Str8 append (%pad (g (lit year)) 4) (%pad (g (lit month)) 2) (%pad (g (lit day)) 2) "T"
+                 (%pad (g (lit hour)) 2) (%pad (g (lit minute)) 2) (%pad (g (lit second)) 2))))
+
+; A KRL as krl_dump prints it: in its specification's words where there
+; are some.
+(def %krl-dump
+  (fn (_ krl)
+    (def name (fn (_ r) (ssh-get-text (ssh-in (first r) 0 (rest r)))))
+    (def fp (fn (_ r) (ssh-blob-fingerprint (list (first r) 0 (rest r)))))
+    (Str8 join ""
+      (List append
+        (list "# KRL version " (%num (first krl)) "\n# Generated at " (%stamp (List ref 1 krl)) "\n"
+              (if (= (Str8 length (List ref 2 krl)) 0) "" (Str8 append "# Comment: " (List ref 2 krl) "\n")) "\n")
+        (List map (fn (_ h) ((fn (_ r) (Str8 append "hash: " (fp r) " # " (name r) "\n")) (ssh-krl-unhex h))) (List ref 4 krl))
+        (List map (fn (_ h) (Str8 append "hash: SHA256:" h "\n")) (List ref 6 krl))
+        (List map (fn (_ h) (Str8 append "# hash SHA1:" h "\n")) (List ref 5 krl))
+        (List map
+          (fn (_ c)
+            (Str8 append "\n"
+              (if (str=? (first c) "") "# Wildcard CA\n"
+                ((fn (_ r) (Str8 append "# CA key " (name r) " " (fp r) "\n")) (ssh-krl-unhex (first c))))
+              (Str8 join "" (List map (fn (_ s) (Str8 append "serial: " (%num (first s)) (if (= (first s) (rest s)) "" (Str8 append "-" (%num (rest s)))) "\n"))
+                              (List ref 1 c)))
+              (Str8 join "" (List map (fn (_ i) (Str8 append "id: " i "\n")) (List ref 2 c)))))
+          (List ref 3 krl))))))
+
+(def %krl-say
+  (fn (_ krl key path comment)
+    (def revoked (ssh-krl-revokes? krl key))
+    (%say 1 (Str8 append path (if (= (Str8 length comment) 0) "" (Str8 append " (" comment ")")) ": " (if revoked "REVOKED" "ok") "\n"))
+    revoked))
+
+; Each key a file lists checked, as check_krl_file checks them: (KEYS .
+; REVOKED), KEYS 0 when the file does not open or lists none -- a private
+; key's first line ends the reading.  A line not a key is fatal.
+(def %krl-keys
+  (fn (_ krl path)
+    (def text (guard (e ()) (File read-all path)))
+    (if (null? text) (pair 0 #f)
+      ((fn (self ls i n revoked)
+         (if (null? ls) (pair n revoked)
+           (do (def t ((fn (_ t) (first (Str8 split "\r" t))) (%skip-blank (first ls))))
+               (match
+                 ((if (= (Str8 length t) 0) #t (= (%code t 0) 35)) (self (rest ls) (+ i 1) n revoked))
+                 ((if (= n 0) (if (>= (Str8 length t) 10) (str=? (Str8 sub 0 10 t) "-----BEGIN") #f) #f) (pair n revoked))
+                 (#t (do (def ws (%words-of t))
+                         (def key (if (< (List length ws) 2) () (ssh-pubkey-of-line (first ws) (List ref 1 ws))))
+                         (when (null? key) (%die (Str8 append path ":" (%num i) ": invalid key")))
+                         (def c (Str8 join " " (List drop 2 ws)))
+                         (def r (%krl-say krl key path (if (= (Str8 length c) 0) path c)))
+                         (self (rest ls) (+ i 1) (+ n 1) (if revoked #t r))))))))
+       (Str8 split "\n" text) 1 0 #f))))
+
+; -Q: each file's keys checked against the KRL; FILE.pub's when it lists
+; none, or the public half of the private key it holds.  1 when any is
+; revoked.
+(def %check-krl
+  (fn (_ path dump files)
+    (guard (e (%fatal (e msg)))
+      (when (null? path) (%die "KRL checking requires an input file"))
+      (def krl (%load-krl path))
+      (when dump (%say 1 (%krl-dump krl)))
+      (if (List fold
+            (fn (_ any f)
+              (def a (%krl-keys krl f))
+              (def b (if (> (first a) 0) a (%krl-keys krl (Str8 append f ".pub"))))
+              (def r
+                (if (> (first b) 0) (rest b)
+                  ((fn (_ k)
+                     (when (if (null? k) #t (%wrong k))
+                       (%die (Str8 append "Cannot load public key " f ": " (if (File exists? f) "invalid format" "No such file or directory"))))
+                     (%krl-say krl (List ref 1 k) f ""))
+                   (%read-key f ()))))
+              (if any #t r))
+            #f files)
+        1 0))))
+
 ; The key tool's plan done; the exit status.
 (def ssh-keygen-main
   (fn (_ what)
@@ -733,6 +980,8 @@
       ((eq? (first what) (lit passphrase)) (%passphrase (a 1) (a 2) (a 3) (a 4)))
       ((eq? (first what) (lit hosts)) (%hosts (a 1)))
       ((eq? (first what) (lit certify)) (%certify (a 1) (a 2) (a 3) (a 4) (a 5) (a 6) (a 7) (a 8) (a 9) (a 10)))
+      ((eq? (first what) (lit krl)) (%gen-krl (a 1) (a 2) (a 3) (a 4) (a 5) (a 6) (a 7)))
+      ((eq? (first what) (lit check-krl)) (%check-krl (a 1) (a 2) (a 3)))
       ((eq? (first what) (lit find)) (%find (a 1) (a 2)))
       (#t (%remove (a 1) (a 2))))))
 

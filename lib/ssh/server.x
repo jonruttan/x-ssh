@@ -54,7 +54,7 @@
   ssh-config-line ssh-config-bad ssh-config-arg ssh-config-one ssh-config-choice ssh-config-yes? ssh-config-int-or-nil
   ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-algorithms ssh-config-cidrs ssh-config-cidrs-take?)
 (import ssh/sys ssh-sys-me)
-(import ssh/known ssh-revoked-by)
+(import ssh/known ssh-revoked-by ssh-revoked-why)
 
 (import x/core/doors obj-ref obj-set! str-byte-ref char->int str-byte-len str-make ffi-dlopen ffi-dlsym ptr-call)
 (def %cvt (prim-ref (lit convert) (lit to)))
@@ -437,7 +437,8 @@
        (if (null? fs) #f
          ((fn (_ r)
             (match
-              ((str? r) (do (%log-at "error" (Str8 append "Error checking authentication key " label " " fp " in revoked keys file " (first fs) ": " r)) #t))
+              ((str? r) (do ((fn (_ w) (unless (null? w) (%log-at "error" w))) (ssh-revoked-why (first fs)))
+                            (%log-at "error" (Str8 append "Error checking authentication key " label " " fp " in revoked keys file " (first fs) ": " r)) #t))
               (r (do (%log-at "error" (Str8 append "Authentication key " label " " fp " revoked by file " (first fs))) #t))
               (#t (self (rest fs)))))
           (ssh-revoked-by (first fs) key))))

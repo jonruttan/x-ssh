@@ -730,7 +730,10 @@ kill $oakpid 2>/dev/null
 mkdir -p "$fx/rk"
 ssh-keygen -q -t ed25519 -N '' -C rk -f "$fx/rk/plain"
 ssh-keygen -q -t ed25519 -N '' -C rkc -f "$fx/rk/cert"
-ssh-keygen -q -s "$fx/uca" -I rkc -n "$user" "$fx/rk/cert.pub"
+ssh-keygen -q -s "$fx/uca" -I rkc -n "$user" -z 7 "$fx/rk/cert.pub"
+printf 'serial: 5-9\n' > "$fx/rk/serials"
+printf 'id: rkc\n' > "$fx/rk/ids"
+printf 'hash: %s\n' "$(ssh-keygen -lf "$fx/rk/cert.pub" | cut -d' ' -f2)" > "$fx/rk/hash"
 cp "$fx/rk/plain.pub" "$fx/rk/keys"
 rkx=$((port + 45))
 rko=$((port + 46))
@@ -746,21 +749,32 @@ started "$fx/xrk.log" "$rkx"
 started "$fx/ork.log" "$rko"
 rklines() {
 	tail -n "+$2" "$1" | tr -d '\r' \
-		| grep -E 'Accepted (key|certificate|publickey)|revoked by file|in revoked keys file' \
+		| grep -E 'Accepted (key|certificate|publickey)|revoked by file|in revoked keys file|ssh_krl_from_blob' \
 		| sed 's/ port [0-9]*//'
 }
-# NAME|the list's lines, from files' public lines or text|the identity
+# NAME|the list: files' public lines, !text, k:ssh-keygen -k's arguments, or
+# ~ for a KRL cut short|the identity
 rkcases="none listed|$fx/oca.pub|plain
 the key listed|$fx/rk/plain.pub|plain
 another listed, the certificate in|$fx/rk/plain.pub|cert
 the certificate's key listed|$fx/rk/cert.pub|cert
 the certificate's CA listed|$fx/uca.pub|cert
 the list missing|-|plain
-a line not a key|!not a key|plain"
+a line not a key|!not a key|plain
+a KRL naming the key|k:$fx/rk/plain.pub|plain
+a KRL naming another, the certificate in|k:$fx/oca.pub|cert
+a KRL revoking the certificate's serial|k:-s $fx/uca.pub $fx/rk/serials|cert
+a KRL revoking its key id under any CA|k:-s none $fx/rk/ids|cert
+a KRL revoking the certificate's key by hash|k:$fx/rk/hash|cert
+a KRL naming the certificate's CA|k:$fx/uca.pub|cert
+a KRL cut short|~|plain"
 while IFS='|' read -r name list id; do
 	case $list in
 		-) rm -f "$fx/rk/list" ;;
 		!*) printf '# revoked\n%s\n' "${list#!}" > "$fx/rk/list" ;;
+		k:*) # shellcheck disable=SC2086
+			ssh-keygen -q -k -f "$fx/rk/list" ${list#k:} ;;
+		'~') printf 'SSHKRL\n\000\000\000\000\001' > "$fx/rk/list" ;;
 		*) { echo '# revoked'; cut -d' ' -f1-2 "$list"; } > "$fx/rk/list" ;;
 	esac
 	xl=$(($(wc -l < "$fx/xrk.log") + 1)); ol=$(($(wc -l < "$fx/ork.log") + 1))
@@ -776,14 +790,6 @@ while IFS='|' read -r name list id; do
 done <<CASES
 $rkcases
 CASES
-# a KRL, which x-ssh does not read, refuses every key
-ssh-keygen -q -k -f "$fx/rk/list" "$fx/oca.pub"
-xo=$(akrun "$rkx" "127.0.0.1 echo in" "$fx/rk/plain")
-if [ "$(printf %s "$xo" | tail -1)" = "status 255" ] && grep -q 'in revoked keys file .*: KRL files are not served' "$fx/xrk.log"; then
-	echo "ok: revoked keys -- a KRL, not read, refuses every key"
-else
-	fail "revoked keys: a KRL let the key in: $xo"
-fi
 kill_tree $xrkpid
 kill $orkpid 2>/dev/null
 

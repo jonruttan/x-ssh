@@ -17,7 +17,8 @@
 #            StrictHostKeyChecking yes, a host whose key has changed
 #            refused, each status 255 before authentication
 #   revoked  a host key an @revoked line or a RevokedHostKeys file
-#            names, x-ssh's client and OpenSSH's saying the same
+#            names, a list of keys or a KRL, x-ssh's client and OpenSSH's
+#            saying the same
 #   input    200000 random bytes on the client's standard input, past
 #            Dropbear's 24 KB window, through `cksum` on the far side
 #   ciphers  AES-CTR with HMAC-SHA2-256 (Dropbear builds without -512 by
@@ -41,6 +42,8 @@
 #   rewrite  ssh-keygen -p turns Dropbear's host key into a file
 #            OpenSSH's ssh-keygen reads as the key dropbearkey shows
 #   known    ssh-keygen -F and -R on a known_hosts, as OpenSSH's do them
+#   krl      ssh-keygen -k and -k -u write the KRLs OpenSSH's write; -Q and
+#            -Q -l say what OpenSSH's do; each refusal as OpenSSH's
 #   config   ssh -G for a Host block's Hostname, Port and User, as
 #            OpenSSH's ssh -G prints them
 #   forward  -N -L: a local port carried through the Dropbear to its own
@@ -153,6 +156,11 @@ mkdir -p "$fx/rev"
 printf '%s\n' "$other" > "$fx/rev/other.list"
 printf '%s\n' "$hk" > "$fx/rev/host.list"
 printf '# a comment\n\nnot a key\n' > "$fx/rev/bad.list"
+ssh-keygen -q -k -f "$fx/rev/host.krl" "$fx/rev/host.list"
+ssh-keygen -q -k -f "$fx/rev/other.krl" "$fx/rev/other.list"
+printf 'hash: %s\n' "$(ssh-keygen -lf "$fx/hostkey.pub" | cut -d' ' -f2)" > "$fx/rev/hash.spec"
+ssh-keygen -q -k -f "$fx/rev/hash.krl" "$fx/rev/hash.spec"
+printf 'SSHKRL\n\000\000\000\000\001' > "$fx/rev/short.krl"
 # NAME|known_hosts lines, %s the host key|ssh's options
 revcases="@revoked for the host and port|[127.0.0.1]:$port %s;@revoked [127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes
 @revoked by a pattern|[127.0.0.1]:$port %s;@revoked [127.0.0.*]:*,!other %s|-o StrictHostKeyChecking=accept-new
@@ -160,7 +168,11 @@ revcases="@revoked for the host and port|[127.0.0.1]:$port %s;@revoked [127.0.0.
 RevokedHostKeys naming the key|[127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes -o RevokedHostKeys=$fx/rev/host.list
 RevokedHostKeys naming another|[127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes -o RevokedHostKeys=$fx/rev/other.list
 RevokedHostKeys missing|[127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes -o RevokedHostKeys=$fx/rev/missing.list
-RevokedHostKeys not reading|[127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes -o RevokedHostKeys=$fx/rev/bad.list"
+RevokedHostKeys not reading|[127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes -o RevokedHostKeys=$fx/rev/bad.list
+a KRL naming the key|[127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes -o RevokedHostKeys=$fx/rev/host.krl
+a KRL naming another|[127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes -o RevokedHostKeys=$fx/rev/other.krl
+a KRL revoking the key by hash|[127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes -o RevokedHostKeys=$fx/rev/hash.krl
+a KRL cut short|[127.0.0.1]:$port %s|-o StrictHostKeyChecking=yes -o RevokedHostKeys=$fx/rev/short.krl"
 while IFS='|' read -r name lines opts; do
 	printf '%s\n' "$lines" | tr ';' '\n' | while IFS= read -r l; do printf "$l\n" "$hk"; done > "$fx/rev/known_hosts"
 	for who in x o; do
@@ -595,6 +607,134 @@ if [ "$status" = 255 ] && [ $took -lt 40 ] && grep -q 'ChannelTimeout' "$fx/fwd.
 else
 	fail "idle: status $status after ${took}s"
 	cat "$fx/fwd.err" >&2
+fi
+
+# krl: x-ssh's ssh-keygen -k writes the KRL OpenSSH's writes of the same
+# keys and specification, the time it was made aside; -u adds to one as
+# OpenSSH's does; -Q and -Q -l say what OpenSSH's do of each key; each
+# refusal in OpenSSH's words
+k="$fx/krl"
+mkdir -p "$k"
+ssh-keygen -q -t ed25519 -N '' -C kca -f "$k/ca"
+ssh-keygen -q -t ed25519 -N '' -C one -f "$k/one"
+ssh-keygen -q -t ecdsa -N '' -C two -f "$k/two"
+ssh-keygen -q -t rsa -b 2048 -N '' -C three -f "$k/three"
+ssh-keygen -q -t ed25519 -N '' -C four -f "$k/four"
+ssh-keygen -q -t ed25519 -N '' -C five -f "$k/five"
+ssh-keygen -q -s "$k/ca" -I serial7 -z 7 "$k/one.pub" 2> /dev/null
+ssh-keygen -q -s "$k/ca" -I byid "$k/two.pub" 2> /dev/null
+ssh-keygen -q -s "$k/ca" -I alice -z 300 "$k/four.pub" 2> /dev/null
+{
+	echo '# serials listed, in a range and in a bitmap'
+	for s in 1 3 5 100-200 1000 1002 1003 1005-1010 5000-5003 0x2000 017 40000; do echo "serial: $s"; done
+	echo '  id: alice'
+	printf 'id: carol\t# a comment\n'
+	echo "key: $(cut -d' ' -f1-2 "$k/four.pub")"
+	echo "sha1: $(cut -d' ' -f1-2 "$k/two.pub")"
+	echo "SHA256: $(cut -d' ' -f1-2 "$k/five.pub")"
+	echo "hash: $(ssh-keygen -lf "$k/three.pub" | cut -d' ' -f2)"
+} > "$k/spec"
+printf 'id: bob\nid: alice\nserial: 7\n' > "$k/wild"
+undated() { head -c 20 "$1"; tail -c +29 "$1"; }
+for who in x o; do
+	if [ $who = x ]; then kg="$X -l ssh -- ssh-keygen"; else kg=ssh-keygen; fi
+	{
+		$kg -k -f "$k/$who.krl" -s "$k/ca.pub" -z 9 -C 'a comment' "$k/spec" "$k/one-cert.pub" "$k/two-cert.pub" "$k/five.pub" 2>&1; echo "status $?"
+		$kg -k -f "$k/$who.wild" -s none "$k/wild" 2>&1; echo "status $?"
+	} > "$k/$who.said"
+done
+xu="$k/x.krl.u"; ou="$k/o.krl.u"
+cp "$k/o.krl" "$xu"; cp "$k/o.krl" "$ou"
+"$X" -l ssh -- ssh-keygen -q -k -u -f "$xu" -s "$k/ca.pub" "$k/wild" "$k/four-cert.pub" 2>> "$fx/client.err"
+ssh-keygen -q -k -u -f "$ou" -s "$k/ca.pub" "$k/wild" "$k/four-cert.pub"
+if cmp -s "$k/x.said" "$k/o.said" && [ "$(undated "$k/x.krl" | od -c)" = "$(undated "$k/o.krl" | od -c)" ] \
+	&& [ "$(undated "$k/x.wild" | od -c)" = "$(undated "$k/o.wild" | od -c)" ] && cmp -s "$xu" "$ou"; then
+	echo "ok: krl -- ssh-keygen -k and -k -u write OpenSSH's KRLs byte for byte ($(wc -c < "$k/o.krl" | tr -d ' ') bytes)"
+else
+	{ echo "x-ssh:"; cat "$k/x.said"; echo "OpenSSH:"; cat "$k/o.said"; } > "$fx/client.err"
+	fail "krl: ssh-keygen -k wrote another KRL"
+fi
+keys="$k/one.pub $k/one-cert.pub $k/two-cert.pub $k/three.pub $k/four.pub $k/four-cert.pub $k/five.pub $k/ca.pub"
+for who in x o; do
+	if [ $who = x ]; then kg="$X -l ssh -- ssh-keygen"; else kg=ssh-keygen; fi
+	{
+		# shellcheck disable=SC2086
+		$kg -Q -f "$k/o.krl" $keys 2>&1; echo "status $?"
+		$kg -Q -l -f "$k/o.krl.u" "$k/five.pub" 2>&1; echo "status $?"
+		$kg -Q -l -f "$k/o.wild" "$k/four.pub" 2>&1; echo "status $?"
+	} > "$k/$who.q"
+done
+if cmp -s "$k/x.q" "$k/o.q"; then
+	echo "ok: krl -- ssh-keygen -Q and -Q -l say what OpenSSH's do ($(grep -c REVOKED "$k/o.q") keys revoked)"
+else
+	{ echo "x-ssh:"; cat "$k/x.q"; echo "OpenSSH:"; cat "$k/o.q"; } > "$fx/client.err"
+	fail "krl: ssh-keygen -Q"
+fi
+printf 'serial: 12x\n' > "$k/bad-serial"
+printf 'serial: 9-3\n' > "$k/bad-range"
+printf 'hash: MD5:00\n' > "$k/bad-hash"
+printf 'not a key\n' > "$k/bad-key"
+printf 'SSHKRL\n\000\000\000\000\001' > "$k/short.krl"
+# NAME|ssh-keygen's arguments
+krlerrs="no file|-k $k/spec
+a serial with no CA|-k -f $k/e.krl $k/wild
+a serial not a number|-k -f $k/e.krl -s $k/ca.pub $k/bad-serial
+a range backwards|-k -f $k/e.krl -s $k/ca.pub $k/bad-range
+a hash not SHA256|-k -f $k/e.krl $k/bad-hash
+a line not a key|-k -f $k/e.krl $k/bad-key
+a file missing|-k -f $k/e.krl $k/missing
+a CA missing|-k -f $k/e.krl -s $k/missing $k/wild
+a KRL to add to missing|-k -u -f $k/missing.krl $k/wild
+no KRL to check|-Q $k/one.pub
+a KRL missing|-Q -f $k/missing.krl $k/one.pub
+a KRL not one|-Q -f $k/spec $k/one.pub
+a KRL cut short|-Q -f $k/short.krl $k/one.pub"
+while IFS='|' read -r name args; do
+	# shellcheck disable=SC2086
+	xo=$("$X" -l ssh -- ssh-keygen $args 2>&1; echo "status $?")
+	# shellcheck disable=SC2086
+	oo=$(ssh-keygen $args 2>&1; echo "status $?")
+	if [ "$xo" = "$oo" ]; then
+		echo "ok: krl -- $name: $(printf '%s' "$xo" | head -1 | tr -d '\r' | sed "s|$k/||g"), $(printf '%s' "$xo" | tail -1)"
+	else
+		printf 'x-ssh:\n%s\nOpenSSH:\n%s\n' "$xo" "$oo" > "$fx/client.err"
+		fail "krl: $name"
+	fi
+done <<CASES
+$krlerrs
+CASES
+# -Q checks each key a file lists, as OpenSSH has since 2026-10-30
+# (upstream da04dd48ee), after the 10.5p1 here, which checks the first;
+# a key with no comment is named by its file
+{ cat "$k/one.pub"; cut -d' ' -f1-2 "$k/five.pub"; } > "$k/both.pub"
+out=$("$X" -l ssh -- ssh-keygen -Q -f "$k/o.krl" "$k/both.pub" 2>&1; echo "status $?")
+if [ "$out" = "$(printf '%s (one): ok\n%s (%s): REVOKED\nstatus 1' "$k/both.pub" "$k/both.pub" "$k/both.pub")" ]; then
+	echo "ok: krl -- -Q checks each key of a file, as OpenSSH since 2026-10-30"
+else
+	fail "krl: -Q of a file of two keys said '$out'"
+fi
+
+# a # in a specification line starts a comment only at the start of the
+# line or after a blank, as OpenSSH has since 2026-11-26 (upstream
+# f154eff2a9), after the 10.5p1 here, which ends the line at any #
+printf 'id: has#hash # a comment\n' > "$k/hashid"
+"$X" -l ssh -- ssh-keygen -q -k -f "$k/hashid.krl" -s none "$k/hashid" 2>> "$fx/client.err"
+if ssh-keygen -Q -l -f "$k/hashid.krl" 2>&1 | grep -qx 'id: has#hash'; then
+	echo "ok: krl -- a # within a key id is kept, as OpenSSH since 2026-11-26"
+else
+	fail "krl: the key id with a # in it was not kept"
+fi
+
+# keys revoked whole are written shortest first, then by their bytes, as
+# OpenSSH has since 2026-11-10 (upstream d008181115), after the 10.5p1
+# here, which orders them by their bytes first
+"$X" -l ssh -- ssh-keygen -q -k -f "$k/order.krl" "$k/three.pub" "$k/five.pub" 2>> "$fx/client.err"
+order=$(grep -abo 'ssh-ed25519\|ssh-rsa' "$k/order.krl" | cut -d: -f2 | tr '\n' ' ')
+ssh-keygen -Q -f "$k/order.krl" "$k/three.pub" "$k/five.pub" > "$k/order.q" 2>&1
+if [ "$order" = "ssh-ed25519 ssh-rsa " ] && [ "$(grep -c REVOKED "$k/order.q")" = 2 ]; then
+	echo "ok: krl -- keys revoked whole are written shortest first, as OpenSSH since 2026-11-10"
+else
+	fail "krl: keys revoked whole written in the order '$order'"
 fi
 
 # git: x-ssh's ssh as git's, a wrapper named ssh so git gives it OpenSSH's

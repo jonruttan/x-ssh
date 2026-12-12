@@ -15,7 +15,8 @@
 ; first file when the policy accepts it.  A host certificate is checked
 ; against the CA keys `@cert-authority` lines name for the host, their
 ; host patterns matched as OpenSSH matches them; a key an `@revoked` line
-; names for the host is refused, and so is a certificate of it or by it.
+; names for the host is refused, and so is a certificate of it or by it;
+; so is one a revoked-keys file names, a KRL or a list of keys.
 ; Blank lines, comments and
 ; other @-markers are passed over; hashed names (`|1|...`) match nothing, so a
 ; host known only by its hash is unknown here.
@@ -27,6 +28,7 @@
 (import x/codec/base64)
 (import ssh/pubkey ssh-pubkey-type ssh-pubkey-base64 ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain ssh-pubkey-of-line)
 (import ssh/config ssh-config-patterns?)
+(import ssh/krl ssh-krl-file ssh-krl? ssh-krl-read ssh-krl-why ssh-krl-revokes?)
 
 (import x/core/doors str-byte-ref char->int str-byte-len)
 
@@ -144,20 +146,22 @@
      files)))
 
 ; Whether a revoked-keys file, RevokedKeys' or RevokedHostKeys', names a
-; key, as OpenSSH's sshkey_check_revoked reads a file of keys a line
-; each: #t when a line holds the key, or for a certificate its plain key
-; or its CA; #f when none does; or the reason the file does not read, in
-; OpenSSH's words -- a key refused, since its revocation cannot be
-; told.  A KRL, as ssh-keygen -k writes, is not read.
+; key, as OpenSSH's sshkey_check_revoked reads one: a KRL, as ssh-keygen
+; -k writes it, checked as ssh/krl checks a key; else a file of keys a
+; line each, a line holding the key, or for a certificate its plain key
+; or its CA.  #t when the file revokes the key; #f when it does not; or
+; the reason the file does not read, in OpenSSH's words -- a key
+; refused, since its revocation cannot be told.
 (def %key-types (list "ssh-ed25519" "ssh-rsa" "ecdsa-sha2-nistp256" "ecdsa-sha2-nistp384" "ecdsa-sha2-nistp521"))
 (def ssh-revoked-by
   (fn (_ path key)
-    (def text (guard (e ()) (File read-all path)))
+    (def bytes (ssh-krl-file path))
     (def keys (if (ssh-pubkey-cert? key) (list (ssh-pubkey-plain key) (List ref 8 (ssh-pubkey-cert key))) (list key)))
     (def wants (List map (fn (_ k) (pair (ssh-pubkey-type k) (ssh-pubkey-base64 k))) keys))
     (match
-      ((null? text) (if (File exists? path) "Permission denied" "No such file or directory"))
-      ((if (>= (Str8 length text) 6) (str=? (Str8 sub 0 6 text) "SSHKRL") #f) "KRL files are not served")
+      ((str? bytes) bytes)
+      ((ssh-krl? (first bytes) (rest bytes))
+        ((fn (_ k) (if (str? k) k (ssh-krl-revokes? k key))) (ssh-krl-read (first bytes) (rest bytes))))
       (#t
         ((fn (self ls)
            (if (null? ls) #f
@@ -172,7 +176,13 @@
                      "invalid format")
                    ((List any? (fn (_ w) (if (str=? (first w) (first ws)) (str=? (rest w) (List ref 1 ws)) #f)) wants) #t)
                    (#t (self (rest ls)))))))
-         (Str8 split "\n" text))))))
+         (Str8 split "\n" (guard (e "") (File read-all path))))))))
+
+; The line OpenSSH logs of a revoked-keys file that is a KRL and does
+; not read, before the error it gives: krl.c's, or ().
+(def ssh-revoked-why
+  (fn (_ path)
+    ((fn (_ b) (if (str? b) () (if (ssh-krl? (first b) (rest b)) (ssh-krl-why (first b) (rest b)) ()))) (ssh-krl-file path))))
 
 ; The key recorded for the name in path, its directory made if missing.
 (def ssh-known-add!
@@ -201,4 +211,4 @@
           (File write-all path body)))
     (List map first gone)))
 
-(provide ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add! ssh-known-find ssh-known-remove! ssh-known-cas ssh-known-ca ssh-known-revoked ssh-revoked-by)
+(provide ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add! ssh-known-find ssh-known-remove! ssh-known-cas ssh-known-ca ssh-known-revoked ssh-revoked-by ssh-revoked-why)

@@ -50,10 +50,10 @@
 (import x/sys/pty)
 (import ssh/sftp ssh-sftp-main ssh-sftp-options)
 (import ssh/config ssh-config-read ssh-config-options ssh-config-first ssh-config-all ssh-config-faults
-  ssh-config-time ssh-config-patterns? ssh-config-sshd-keywords
+  ssh-config-time ssh-config-patterns? ssh-config-glob ssh-config-sshd-keywords
   ssh-config-line ssh-config-bad ssh-config-arg ssh-config-one ssh-config-choice ssh-config-yes? ssh-config-int-or-nil
   ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-algorithms ssh-config-cidrs ssh-config-cidrs-take?)
-(import ssh/sys ssh-sys-me)
+(import ssh/sys ssh-sys-me ssh-sys-local ssh-sys-after-op)
 (import ssh/known ssh-revoked-by ssh-revoked-why)
 
 (import x/core/doors obj-ref obj-set! str-byte-ref char->int str-byte-len str-make ffi-dlopen ffi-dlsym ptr-call)
@@ -83,9 +83,11 @@
 
 ; A line logged at a level, when the log level takes it: to syslog under
 ; the ident sshd in the facility, or, under -e, -E or where no daemon
-; listens, to the descriptor, a debug line led by its level.
+; listens, to the descriptor, a debug line led by its level; cut to the
+; 1023 bytes OpenSSH's log buffer holds.
 (def %log-at
-  (fn (_ level text)
+  (fn (_ level whole)
+    (def text (if (> (str-byte-len whole) 1023) (Str8 sub 0 1023 whole) whole))
     (def rank (%rank level))
     (when (<= rank (obj-ref %log-to 4))
       (do (def severity (first (rest (List ref rank %levels))))
@@ -128,8 +130,7 @@
   (list (pair "allowusers" "") (pair "denyusers" "") (pair "allowgroups" "") (pair "denygroups" "")
         (pair "match" "") (pair "forcecommand" "none") (pair "chrootdirectory" "none")
         (pair "authenticationmethods" "any") (pair "permitopen" "any") (pair "permitlisten" "any")
-        (pair "authorizedkeyscommand" "none") (pair "authorizedprincipalsfile" "none")
-        (pair "authorizedprincipalscommand" "none")
+        (pair "authorizedkeyscommand" "none")
         (pair "refuseconnection" "no") (pair "setenv" "none")))
 
 (def %port
@@ -187,6 +188,30 @@
                (self (rest ls) (pair args acc))))))
      (List filter (fn (_ l) (str=? (first l) "subsystem")) lines) ())))
 
+; AuthorizedPrincipalsCommand, the rest of its line, or () for none: each
+; line an absolute path or none, and one in force wanting
+; AuthorizedPrincipalsCommandUser, as OpenSSH's sshd has them.
+(def %principals-command
+  (fn (_ lines)
+    (def ls (List filter (fn (_ l) (str=? (first l) "authorizedprincipalscommand")) lines))
+    (List for-each
+      (fn (_ l)
+        (def a (ssh-config-arg l))
+        (unless (if (%prefix? "/" a) #t (str=? (Str8 downcase a) "none"))
+          (ssh-config-bad l "AuthorizedPrincipalsCommand must be an absolute path")))
+      ls)
+    (List for-each
+      (fn (_ l) (when (= (Str8 length (ssh-config-arg l)) 0) (ssh-config-bad l "missing AuthorizedPrincipalsCommandUser argument.")))
+      (List filter (fn (_ l) (str=? (first l) "authorizedprincipalscommanduser")) lines))
+    (def c (if (null? ls) () (ssh-config-arg (first ls))))
+    (match
+      ((if (null? c) #t (str=? (Str8 downcase c) "none")) ())
+      ((null? (ssh-config-line lines "authorizedprincipalscommanduser"))
+        (Err raise 'value "AuthorizedPrincipalsCommand set without AuthorizedPrincipalsCommandUser" ()))
+      (#t c))))
+
+(def %or-none (fn (_ v) (if (null? v) "none" v)))
+
 ; The settings in force, from the lines in order: an alist.  Command-line
 ; Port lines, from -p or -o, stand in place of the file's.  Raises a
 ; label 'value Err whose message is OpenSSH's for a value it refuses.
@@ -227,6 +252,9 @@
                                           "rsa-sha2-512-cert-v01@openssh.com" "rsa-sha2-256-cert-v01@openssh.com"
                                           "ssh-ed25519" "ecdsa-sha2-nistp256" "ecdsa-sha2-nistp384" "ecdsa-sha2-nistp521" "rsa-sha2-512" "rsa-sha2-256")))
           (pair (lit user-cas) ((fn (_ p) (if (str=? (Str8 downcase p) "none") () p)) (ssh-config-one lines "trustedusercakeys" "none")))
+          (pair (lit principals-file) ((fn (_ p) (if (str=? (Str8 downcase p) "none") () p)) (ssh-config-one lines "authorizedprincipalsfile" "none")))
+          (pair (lit principals-command) (%principals-command lines))
+          (pair (lit principals-user) ((fn (_ l) (if (null? l) () (ssh-config-arg l))) (ssh-config-line lines "authorizedprincipalscommanduser")))
           (pair (lit revoked) ((fn (_ ps) (if (if (null? ps) #t (if (null? (rest ps)) (str=? (Str8 downcase (first ps)) "none") #f)) () ps))
                                (ssh-config-first lines "revokedkeys")))
           (pair (lit empty) (ssh-config-yes? lines "permitemptypasswords" #f))
@@ -262,6 +290,9 @@
                 (Str8 append "pubkeyauthentication " (yn (%get s (lit pubkey))))
                 (Str8 append "pubkeyacceptedalgorithms " (Str8 join "," (%get s (lit pubkey-algs))))
                 (Str8 append "trustedusercakeys " (if (null? (%get s (lit user-cas))) "none" (%get s (lit user-cas))))
+                (Str8 append "authorizedprincipalsfile " (%or-none (%get s (lit principals-file))))
+                (Str8 append "authorizedprincipalscommand " (%or-none (%get s (lit principals-command))))
+                (Str8 append "authorizedprincipalscommanduser " (%or-none (%get s (lit principals-user))))
                 (Str8 append "revokedkeys " (if (null? (%get s (lit revoked))) "none" (Str8 join " " (%get s (lit revoked)))))
                 (Str8 append "ciphers " (Str8 join "," (%get s (lit ciphers))))
                 (Str8 append "macs " (Str8 join "," (%get s (lit macs))))
@@ -283,12 +314,15 @@
 ; --- authorized_keys --------------------------------------------------------
 
 ; The files AuthorizedKeysFile names for a user: %h the home directory,
-; %u the user, %% a percent; a relative one under the home directory.
+; %u the user, %U the user's uid, %% a percent; a relative one under the
+; home directory.
 (def %key-files
   (fn (_ names user home)
+    (def pw (%passwd user))
+    (def uid (if (null? pw) "" (%num (List ref 1 pw))))
     (List map
       (fn (_ n)
-        (def e (Str8 join "%" (List map (fn (_ part) (Str8 join user (Str8 split "%u" (Str8 join home (Str8 split "%h" part)))))
+        (def e (Str8 join "%" (List map (fn (_ part) (Str8 join uid (Str8 split "%U" (Str8 join user (Str8 split "%u" (Str8 join home (Str8 split "%h" part)))))))
                                 (Str8 split "%%" n))))
         (if (if (> (Str8 length e) 0) (= (str-byte-ref e 0) #\/) #f) e (Str8 append home "/" e)))
       names)))
@@ -343,7 +377,8 @@
 ;
 ; A certificate lets its user in as OpenSSH's sshd lets it: TrustedUserCAKeys
 ; names its CA, it is a user certificate within its times, its principals
-; name the user, its critical options are ones served and its
+; name the user, or one AuthorizedPrincipalsFile or AuthorizedPrincipalsCommand
+; names, its critical options are ones served and its
 ; source-address takes the client's address.  Each refusal is logged in
 ; OpenSSH's words.  What the user may do once in is a key's grant: (FORCE
 ; PTY PORT AGENT OPENS LISTENS), FORCE the command run in place of the one
@@ -351,7 +386,8 @@
 ; had, then the (HOST . PORT) pairs a forward may connect to and listen
 ; on, () any, PORT a number or "*" -- a
 ; certificate's force-command and its extensions, an authorized_keys key
-; its line's options.
+; its line's options, a principals line its own met with the
+; certificate's.
 
 (def %all-granted (list () #t #t #t () ()))
 
@@ -396,10 +432,312 @@
       (#t (list (if (null? force) () (rest (first force))) cidrs
                 (has "permit-pty") (has "permit-port-forwarding") (has "permit-agent-forwarding"))))))
 
+; --- authorized principals --------------------------------------------------
+;
+; AuthorizedPrincipalsFile and AuthorizedPrincipalsCommand as OpenSSH's
+; sshd has them: once either is set, a certificate whose CA is trusted
+; lets its user in by a line naming one of its principals, the user's
+; own name no longer counting; the line's options are held to as an
+; authorized_keys line's are, then met with the certificate's.
+
+; A user's passwd entry as (NAME UID GID HOME): this process's user's by
+; getpwuid(3), any other's from /etc/passwd; () when there is none.
+(def %passwd
+  (fn (_ user)
+    (def field (fn (_ e k) (rest (List find (fn (_ p) (eq? (first p) k)) e))))
+    (def pw (if (str=? user (ssh-sys-me)) () (%entry "/etc/passwd" user)))
+    (match
+      ((str=? user (ssh-sys-me))
+        ((fn (_ e) (if (null? e) () (list user (field e (lit uid)) (field e (lit gid)) (field e (lit dir)))))
+         (Sys getpwuid (Sys getuid))))
+      ((> (List length pw) 5)
+        (list user (%cvt (List ref 2 pw) (Type named INTEGER) 10) (%cvt (List ref 3 pw) (Type named INTEGER) 10) (List ref 5 pw)))
+      (#t ()))))
+
+; The first line of text, as an authorized_principals file has it, to
+; name one of principals: (LOC . OPTIONS), LOC where:N and OPTIONS as
+; %key-options reads the line's text before the principal; () when no
+; line does.  A `#` ends a line; one with a space or tab within has its
+; options before the last space, or failing one the last tab; a line
+; whose options do not read is logged and passed over.
+(def %principals-line
+  (fn (_ text where principals)
+    (def ws? (fn (_ c) (if (= c #\space) #t (= c #\tab))))
+    (def check
+      (fn (_ line no)
+        (def hash (Str8 index-of "#" line))
+        (def l (if (null? hash) line (Str8 sub 0 hash line)))
+        (def n (Str8 length l))
+        (def a ((fn (self i) (if (if (< i n) (ws? (str-byte-ref l i)) #f) (self (+ i 1)) i)) 0))
+        (def z ((fn (self e) (if (if (> e a) (ws? (str-byte-ref l (- e 1))) #f) (self (- e 1)) e)) n))
+        (if (>= a z) ()
+          (do (def body (Str8 sub a (- z a) l))
+              (def m (Str8 length body))
+              (def last-at (fn (_ c) ((fn (self i) (match ((< i 0) ()) ((= (str-byte-ref body i) c) i) (#t (self (- i 1))))) (- m 1))))
+              (def sp ((fn (_ i) (if (null? i) (last-at #\tab) i)) (last-at #\space)))
+              (def from (if (null? sp) 0 ((fn (self i) (if (if (< i m) (ws? (str-byte-ref body i)) #f) (self (+ i 1)) i)) sp)))
+              (def name (Str8 sub from (- m from) body))
+              (def o (if (null? sp) %no-options (%key-options body)))
+              (def loc (Str8 append where ":" (%num no)))
+              (match
+                ((str? o) (do (%debug (Str8 append loc ": bad principals options: " o)) ()))
+                ((List any? (fn (_ p) (str=? p name)) principals) (pair loc o))
+                (#t ()))))))
+    ((fn (self ls no found)
+       (if (null? ls) found
+         (self (rest ls) (+ no 1) (if (null? found) (check (first ls) no) found))))
+     (Str8 split "\n" text) 1 ())))
+
+; The line the user's AuthorizedPrincipalsFile has for principals, as
+; %principals-line gives it: the path expanded as AuthorizedKeysFile's
+; are, then globbed, each file read in turn; one that does not open, or
+; is not a regular file, logged as OpenSSH's sshd logs it and passed over.
+(def %principals-from-file
+  (fn (_ s user principals)
+    (def path (first (%key-files (list (%get s (lit principals-file))) user (%home user))))
+    (%debug (Str8 append "trying authorized principals file " path))
+    ((fn (self ps)
+       (if (null? ps) ()
+         (do (def p (first ps))
+             (def type (guard (e ()) (File type p)))
+             (def text
+               (match
+                 ((null? type) ())
+                 ((not (eq? type (lit file))) (do (%log (Str8 append "User '" user "' authorized principals '" p "' is not a regular file")) ()))
+                 (#t (guard (e (do (%log (Str8 append "Could not open user '" user "' authorized principals '" p "': " (ssh-sys-after-op (e msg)))) ()))
+                       (File read-all p)))))
+             ((fn (_ hit) (if (null? hit) (self (rest ps)) hit))
+              (if (null? text) () (%principals-line text p principals))))))
+     (ssh-config-glob path))))
+
+; s with its %-tokens expanded from tokens, (LETTER . TEXT) pairs, %% a
+; percent, as OpenSSH's percent_expand expands them: a token not among
+; them, or a % that ends s, ends the connection, logged in its words.
+(def %expand-tokens
+  (fn (_ s tokens)
+    (def n (Str8 length s))
+    (def fatal
+      (fn (_ m)
+        (%log-at "error" (Str8 append "vdollar_percent_expand: " m))
+        (%log-at "error" "percent_expand: failed")
+        (Err raise 'value "percent_expand: failed" ())))
+    ((fn (self i acc)
+       (match
+         ((>= i n) (Str8 join "" (List reverse acc)))
+         ((not (= (str-byte-ref s i) #\%)) (self (+ i 1) (pair (Str8 sub i 1 s) acc)))
+         ((>= (+ i 1) n) (fatal "invalid format"))
+         (#t (do (def k (Str8 sub (+ i 1) 1 s))
+                 (def p (if (str=? k "%") (pair k "%") (List find (fn (_ p) (str=? (first p) k)) tokens)))
+                 (if (null? p) (fatal (Str8 append "unknown key %" k)) (self (+ i 2) (pair (rest p) acc)))))))
+     0 ())))
+
+; A command line's words as OpenSSH's argv_split has them: split at
+; spaces and tabs outside quotes, ' or " quoting, a backslash before a
+; quote, a backslash or, unquoted, a space standing for it; () when a
+; quote does not close.
+(def %argv-split
+  (fn (_ s)
+    (def n (Str8 length s))
+    (def at (fn (_ i) (str-byte-ref s i)))
+    (def ws? (fn (_ c) (if (= c #\space) #t (= c #\tab))))
+    (def qc? (fn (_ c) (if (= c 34) #t (= c 39))))
+    ; a word from i: (NEXT . WORD), or () when its quote does not close
+    (def word
+      (fn (self i q out)
+        (match
+          ((>= i n) (if (= q 0) (pair i (Str8 join "" (List reverse out))) ()))
+          ((= (at i) 92)
+            (if (if (< (+ i 1) n) (if (qc? (at (+ i 1))) #t (if (= (at (+ i 1)) 92) #t (if (= q 0) (= (at (+ i 1)) #\space) #f))) #f)
+              (self (+ i 2) q (pair (Str8 sub (+ i 1) 1 s) out))
+              (self (+ i 1) q (pair "\\" out))))
+          ((if (= q 0) (ws? (at i)) #f) (pair i (Str8 join "" (List reverse out))))
+          ((if (= q 0) (qc? (at i)) #f) (self (+ i 1) (at i) out))
+          ((if (= q 0) #f (= (at i) q)) (self (+ i 1) 0 out))
+          (#t (self (+ i 1) q (pair (Str8 sub i 1 s) out))))))
+    ((fn (self i acc)
+       (match
+         ((>= i n) (List reverse acc))
+         ((ws? (at i)) (self (+ i 1) acc))
+         (#t ((fn (_ w) (if (null? w) () (self (first w) (pair (rest w) acc)))) (word i 0 ())))))
+     0 ())))
+
+; Words as one line, as OpenSSH's argv_assemble writes them for its log:
+; a backslash before each quote and backslash, a word with a space or
+; tab within in double quotes.
+(def %argv-assemble
+  (fn (_ words)
+    (Str8 join " "
+      (List map
+        (fn (_ w)
+          (def ws (if (null? (Str8 index-of " " w)) (not (null? (Str8 index-of "\t" w))) #t))
+          (def e (Str8 join "" (List map (fn (_ i) ((fn (_ c) (if (List any? (fn (_ q) (str=? q c)) (list "\\" "'" "\"")) (Str8 append "\\" c) c)) (Str8 sub i 1 w)))
+                                 (List range 0 (Str8 length w)))))
+          (if ws (Str8 append "\"" e "\"") e))
+        words))))
+
+; A path's directory: /a/b's /a, /a's /.
+(def %dirname
+  (fn (_ p)
+    (def i ((fn (self i) (match ((< i 0) ()) ((= (str-byte-ref p i) #\/) i) (#t (self (- i 1))))) (- (Str8 length p) 1)))
+    (if (if (null? i) #t (= i 0)) "/" (Str8 sub 0 i p))))
+
+; An absolute path with its links, . and .. resolved, as realpath(3)
+; resolves it; (REASON) when it cannot be.
+(def %realpath
+  (fn (_ path)
+    ((fn (self parts done links)
+       (match
+         ((null? parts) (if (str=? done "") "/" done))
+         ((if (str=? (first parts) "") #t (str=? (first parts) ".")) (self (rest parts) done links))
+         ((str=? (first parts) "..") (self (rest parts) ((fn (_ up) (if (str=? up "/") "" up)) (%dirname (if (str=? done "") "/" done))) links))
+         (#t
+           (do (def p (Str8 append done "/" (first parts)))
+               (def t (guard (e ()) (File ltype p)))
+               (match
+                 ((null? t) (list "No such file or directory"))
+                 ((eq? t (lit link))
+                   (if (> links 31) (list "Too many levels of symbolic links")
+                     ((fn (_ to) (self (List append (Str8 split "/" to) (rest parts)) (if (%prefix? "/" to) "" done) (+ links 1)))
+                      (File readlink p))))
+                 (#t (self (rest parts) p links)))))))
+     (Str8 split "/" path) "" 0)))
+
+; Why a command at path, whose stat is st, is not safe to run, as
+; OpenSSH's safe_path judges it for root: its real path a regular file,
+; it and each directory above it owned by root and written by no one
+; else; () when it is safe.
+(def %unsafe-path
+  (fn (_ path st)
+    (def field (fn (_ st k) (rest (List find (fn (_ p) (eq? (first p) k)) st))))
+    (def bad? (fn (_ st) (if (= (field st (lit uid)) 0) (not (= (& (field st (lit mode)) 18) 0)) #t)))
+    (def real (%realpath path))
+    (match
+      ((pair? real) (Str8 append "realpath " path " failed: " (first real)))
+      ((not (eq? (field st (lit file-type)) (lit file))) (Str8 append real " is not a regular file"))
+      ((bad? st) (Str8 append "bad ownership or modes for file " real))
+      (#t ((fn (self d)
+             ((fn (_ dst)
+                (match
+                  ((if (null? dst) #t (bad? dst)) (Str8 append "bad ownership or modes for directory " d))
+                  ((str=? d "/") ())
+                  (#t (self (%dirname d)))))
+              (guard (e ()) (File stat d))))
+           (%dirname real))))))
+
+; argv run as the user pw, (NAME UID GID HOME), as OpenSSH's subprocess
+; runs a command whose output it reads: its standard input /dev/null,
+; its standard error the server's, no other descriptor open, the
+; environment PATH, USER, LOGNAME, HOME and LANG; run as root, it takes
+; the user's groups, group and uid, and run as another user it can be
+; only that one.  (OUTPUT . STATUS).
+(def %run-as
+  (fn (_ pw argv)
+    (def p (Sys pipe))
+    (def lang (Sys getenv "LANG"))
+    (def pid (Sys fork))
+    (when (= pid 0)
+      (def devnull (File open "/dev/null" (lit rdwr)))
+      (Sys dup2 devnull 0)
+      (Sys dup2 (rest p) 1)
+      (List for-each (fn (_ fd) (Sys close fd)) (List range 3 1024))
+      (if (= (Sys getuid) 0)
+        (do (def libc (ffi-dlopen () 1))
+            (def ok? (fn (_ r) (>= (Sys %sign-fold r) 0)))
+            (unless (if (ok? (ptr-call (ffi-dlsym libc "initgroups") (first pw) (List ref 2 pw)))
+                      (if (ok? (ptr-call (ffi-dlsym libc "setgid") (List ref 2 pw))) (ok? (ptr-call (ffi-dlsym libc "setuid") (List ref 1 pw))) #f)
+                      #f)
+              (Sys exit 1)))
+        (unless (= (Sys getuid) (List ref 1 pw)) (Sys exit 1)))
+      (List for-each (fn (_ e) (Sys unsetenv (first (Str8 split "=" e)))) (Sys environ))
+      (Sys setenv "PATH" "/usr/bin:/bin:/usr/sbin:/sbin")
+      (Sys setenv "USER" (first pw))
+      (Sys setenv "LOGNAME" (first pw))
+      (Sys setenv "HOME" (List ref 3 pw))
+      (unless (null? lang) (Sys setenv "LANG" lang))
+      (Sys exec (first argv) (rest argv))
+      (Sys exit 127))
+    (Sys close (rest p))
+    (def buf (str-make 4096))
+    (def text
+      ((fn (self acc)
+         (def n (File read (first p) buf 4096))
+         (if (< n 1) (Str8 join "" (List reverse acc)) (self (pair (Str8 sub 0 n buf) acc))))
+       ()))
+    (Sys close (first p))
+    (pair text (Sys wait pid))))
+
+; The line AuthorizedPrincipalsCommand's output has for the certificate,
+; as %principals-line gives it, LOC (command):N.  The command is split as
+; argv_split splits it and its arguments' %-tokens expanded: %C the
+; connection, %D the routing domain, none here, %U, %u and %h the user's
+; uid, name and home, %t and %T the key's and its CA's types, %f and %F
+; their fingerprints, %k and %K their base64, %i the key id and %s the
+; serial; with no arguments the user's name is its one.  It runs as
+; AuthorizedPrincipalsCommandUser, %u the user, from a path %unsafe-path
+; passes, and lets the line stand only on an exit status of 0.  () when
+; no line names one or the command does not run, logged in OpenSSH's
+; words.
+(def %principals-from-command
+  (fn (_ s key user conn principals)
+    (def tag "AuthorizedPrincipalsCommand")
+    (def line (%get s (lit principals-command)))
+    (def runas-name (%expand-tokens (%get s (lit principals-user)) (list (pair "u" user))))
+    (def runas (%passwd runas-name))
+    (def av (%argv-split line))
+    (def c (ssh-pubkey-cert key))
+    (def ca (List ref 8 c))
+    (def pw (%passwd user))
+    (match
+      ((null? runas)
+        (do (%log-at "error" (Str8 append tag "User \"" runas-name "\" not found: " (if os-darwin? "Operation not permitted" "Success"))) ()))
+      ((null? av) (do (%log-at "error" (Str8 append tag " \"" line "\" contains invalid quotes")) ()))
+      (#t
+        (do (def tokens
+              (list (pair "C" conn) (pair "D" "") (pair "U" (if (null? pw) "" (%num (List ref 1 pw)))) (pair "u" user) (pair "h" (%home user))
+                    (pair "t" (ssh-pubkey-type key)) (pair "T" (ssh-pubkey-type ca))
+                    (pair "f" (ssh-blob-fingerprint (ssh-pubkey-blob (ssh-pubkey-plain key)))) (pair "F" (ssh-blob-fingerprint (ssh-pubkey-blob ca)))
+                    (pair "k" (ssh-pubkey-base64 key)) (pair "K" (ssh-pubkey-base64 ca))
+                    (pair "i" (List ref 2 c)) (pair "s" (%num (first c)))))
+            (def argv (pair (first av) (if (null? (rest av)) (list user) (List map (fn (_ a) (%expand-tokens a tokens)) (rest av)))))
+            (def command (%argv-assemble argv))
+            (def st (guard (e (ssh-sys-after-op (e msg))) (File stat (first av))))
+            (def unsafe (if (str? st) () (%unsafe-path (first av) st)))
+            (match
+              ((str? st) (do (%log-at "error" (Str8 append "Could not stat " tag " \"" (first av) "\": " st)) ()))
+              ((not (null? unsafe)) (do (%log-at "error" (Str8 append "Unsafe " tag " \"" (first av) "\": " unsafe)) ()))
+              (#t
+                (do (def out (%run-as runas argv))
+                    (def hit (%principals-line (first out) "(command)" principals))
+                    (if (= (rest out) 0) hit
+                      (do (%log (Str8 append tag " " command " failed, status " (%num (rest out)))) ()))))))))))
+
+; Whether a principals line's options refuse the user from ip, as
+; OpenSSH's sshd holds them: an expiry-time past, principals= or
+; cert-authority, which have no place there, or a from= the address
+; misses; each logged in its words.
+(def %principals-refused?
+  (fn (_ o user ip)
+    (def from (List ref 1 o))
+    (def from-ok (if (null? from) #t (%from-ok? from ip)))
+    (match
+      ((if (null? (List ref 9 o)) #f (< (List ref 9 o) (Sys now))) (do (%debug (Str8 append "principals: entry expired at " (%num (List ref 9 o)))) #t))
+      ((if (null? (List ref 2 o)) #f (not (List ref 3 o))) (do (%debug "principals: principals on non-CA key") #t))
+      ((List ref 3 o) (do (%debug "principals: cert-authority flag invalid here") #t))
+      ((not (if (null? from-ok) #f from-ok))
+        (do (when (null? from-ok) (%debug "principals: invalid from criteria"))
+            (%log (Str8 append "principals: Authentication tried for " user " with correct key but not from a permitted host (host="
+                               ip ", ip=" ip ", required=" from ")."))
+            #t))
+      (#t #f))))
+
 ; What a certificate grants user from ip under the settings, or () when
-; it lets no one in.
+; it lets no one in; conn names the connection, as %C has it.  With
+; AuthorizedPrincipalsFile or AuthorizedPrincipalsCommand set, the line
+; naming a principal stands in place of the user's name: its command
+; the one forced unless the certificate forces another, and what it
+; permits the most the certificate may.
 (def %cert-grant
-  (fn (_ s key user ip)
+  (fn (_ s key user ip conn)
     (def cas (%get s (lit user-cas)))
     (def c (ssh-pubkey-cert key))
     (def ca (List ref 8 c))
@@ -412,19 +750,30 @@
       ((null? cas) ())
       ((not (%key-in-file? cas ca)) (do (%debug (Str8 append "CA " ca-words " is not listed in " cas)) ()))
       (#t
-        (do (def why (ssh-cert-check key #f user (Sys now)))
+        (do (def file? (not (null? (%get s (lit principals-file)))))
+            (def command? (not (null? (%get s (lit principals-command)))))
+            (def by-file (if file? (%principals-from-file s user (List ref 3 c)) ()))
+            (def found (if (if (null? by-file) command? #f) (%principals-from-command s key user conn (List ref 3 c)) by-file))
+            (def po (if (null? found) () (rest found)))
+            (def why
+              (if (if (if file? #t command?) (null? found) #f) "Certificate does not contain an authorized principal"
+                (ssh-cert-check key #f (if (if file? #t command?) () user) (Sys now))))
             (def o (if (null? why) (%cert-options c) why))
             (match
               ((str? o) (refuse o))
               ((if (null? (List ref 1 o)) #f (not (ssh-config-cidrs-take? (List ref 1 o) ip)))
                 (do (%log (Str8 append "cert: Authentication tried for " user " with valid certificate but not from a permitted source address (" ip ")."))
                     (refuse "Refused by certificate options")))
+              ((if (null? po) #f (%principals-refused? po user ip)) (refuse "Refused by certificate principals options"))
+              ((if (null? po) #f (if (null? (first po)) #f (if (null? (first o)) #f (not (str=? (first po) (first o))))))
+                (refuse "forced command options do not match"))
               (#t
                 (do (%log-at "verbose" (Str8 append "Accepted certificate ID \"" (List ref 2 c) "\" (serial " (%num (first c)) ") signed by " ca-words " via " cas))
-                    (List append (pair (first o) (rest (rest o))) (list () ()))))))))))
+                    (if (null? po) (List append (pair (first o) (rest (rest o))) (list () ()))
+                      (list (if (null? (first po)) (first o) (first po))
+                            (if (List ref 4 po) (List ref 2 o) #f) (if (List ref 5 po) (List ref 3 o) #f) (if (List ref 6 po) (List ref 4 o) #f)
+                            (List ref 7 po) (List ref 8 po)))))))))))
 
-; --- revoked keys ------------------------------------------------------------
-;
 ; Whether RevokedKeys' files revoke a key, as OpenSSH's sshd checks them
 ; before any other: a file naming it, or for a certificate its plain key
 ; or its CA, revokes it, and so does a file that does not read; each
@@ -718,13 +1067,15 @@
 ; Requests answered until one succeeds, for the user this server runs as,
 ; or, run as root, for any user the passwd file names: a key in the
 ; user's authorized_keys file, or a certificate TrustedUserCAKeys's CA
-; signed for the user, whose signature over the session id and the
-; request checks, or the user's password.  A key request with no
+; signed for the user, or for a principal AuthorizedPrincipalsFile or
+; AuthorizedPrincipalsCommand names, whose signature over the session id
+; and the request checks, or the user's password.  A key request with no
 ; signature asks whether the key would do, and is answered PK_OK when it
-; would.  MaxAuthTries failures disconnect.  Answers (USER . GRANT), GRANT
-; what the user may do as %cert-grant gives it.
+; would.  MaxAuthTries failures disconnect.  conn names the connection
+; as %conn-id does.  Answers (USER . GRANT), GRANT what the user may do
+; as %cert-grant gives it.
 (def %authenticate
-  (fn (_ c s from)
+  (fn (_ c s from conn)
     (def sr (ssh-expect! c ssh-msg-service-request "SERVICE_REQUEST"))
     (def sin (ssh-in (first sr) 1 (- (rest sr) 1)))
     (unless (str=? (ssh-get-text sin) "ssh-userauth")
@@ -783,7 +1134,7 @@
                            #f)
                          #f)
                      ; not revoked; then a certificate by TrustedUserCAKeys, then by a cert-authority line
-                     (if (%revoked? s key) () ((fn (_ ip) ((fn (_ g) (if (null? g) (%key-grant s key user ip) g)) (if cert? (%cert-grant s key user ip) ())))
+                     (if (%revoked? s key) () ((fn (_ ip) ((fn (_ g) (if (null? g) (%key-grant s key user ip) g)) (if cert? (%cert-grant s key user ip conn) ())))
                       (first (Str8 split " " from))))
                      ())
                    ()))
@@ -1545,6 +1896,14 @@
     (def e (List find (fn (_ p) (str=? (first p) name)) (Sys signals)))
     (if (null? e) () (rest e))))
 
+; The connection as %C names it to AuthorizedPrincipalsCommand, OpenSSH's
+; "LOCAL PORT REMOTE PORT".
+(def %conn-id
+  (fn (_ fd peer)
+    (def here (ssh-sys-local fd))
+    (Str8 append (if (null? here) "UNKNOWN" (first here)) " " (if (null? here) "65535" (%num (rest here)))
+                 " " (first peer) " " (%num (rest peer)))))
+
 ; One connection served.
 (def %serve-connection
   (fn (_ fd keys s)
@@ -1558,7 +1917,7 @@
         (ssh-algorithms! c (%get s (lit ciphers)) (%get s (lit macs)))
         (ssh-compression! c (if (%get s (lit compression)) (list "none" ssh-zlib) (list "none")))
         (ssh-kex-server! c keys (%get s (lit hostkey-algs)))
-        (%authenticate c s from)))
+        (%authenticate c s from (%conn-id fd peer))))
     (def user (if (null? got) () (first got)))
     (if (null? user)
       (%log (Str8 append "Connection closed by " from " [preauth]"))

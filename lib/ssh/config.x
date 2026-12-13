@@ -33,7 +33,7 @@
 
 ; The keywords whose argument is a command: the rest of the line, quotes
 ; and all, as OpenSSH takes it.
-(def %command-keywords (list "proxycommand" "remotecommand" "localcommand" "knownhostscommand"))
+(def %command-keywords (list "proxycommand" "remotecommand" "localcommand" "knownhostscommand" "authorizedprincipalscommand"))
 
 ; A line's words: the keyword, to a space or an `=`, then the arguments,
 ; a quoted one whole, or a command keyword's one argument, the rest of
@@ -181,7 +181,7 @@
 ; The files a path names, its components' patterns matched against their
 ; directories' entries, in order; a path without one is itself, there or
 ; not.
-(def %glob
+(def ssh-config-glob
   (fn (_ path)
     (def wild? (fn (_ c) (if (null? (Str8 index-of "*" c)) (not (null? (Str8 index-of "?" c))) #t)))
     (def parts (Str8 split "/" path))
@@ -251,7 +251,7 @@
                                       (def t (guard (e ()) (File read-all file)))
                                       (if (null? t) acc
                                         (List append (List reverse (ssh-config-read t file host user local dir)) acc)))
-                           acc (%glob (ssh-config-tilde (if (= (str-byte-ref path 0) #\/) path
+                           acc (ssh-config-glob (ssh-config-tilde (if (= (str-byte-ref path 0) #\/) path
                                                           (if (= (str-byte-ref path 0) #\~) path (Str8 append dir "/" path)))))))
                        acc (rest ws)))))
                (#t (self (rest lines) (+ no 1) active
@@ -409,4 +409,4 @@
   ssh-config-sshd-keywords ssh-config-ssh-keywords
   ssh-config-line ssh-config-bad ssh-config-arg ssh-config-one ssh-config-choice ssh-config-yes? ssh-config-int-or-nil
   ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-algorithms
-  ssh-config-ipv4 ssh-config-cidrs ssh-config-cidrs-take?)
+  ssh-config-ipv4 ssh-config-cidrs ssh-config-cidrs-take? ssh-config-glob)

@@ -60,6 +60,15 @@
 #             ssh-keygen -s beside OpenSSH's, what each says and what
 #             OpenSSH's -L reads of each certificate compared, and an x-ssh
 #             certificate let into OpenSSH's sshd
+#   principals  x-ssh servers and OpenSSH's sshd trusting the user CA: an
+#             AuthorizedPrincipalsFile written afresh for each case -- a
+#             principal listed or not, the user's own name no longer
+#             counting, comments, options from=, command=, no-pty,
+#             cert-authority and expiry-time, a line that does not read, the
+#             file missing, a directory, unreadable; an
+#             AuthorizedPrincipalsCommand, its tokens, environment, output
+#             and exit status, a command root does not own and one missing;
+#             and an AuthorizedPrincipalsCommandUser who is no one
 #   test      -t passes a sound configuration and refuses AllowUsers
 #   sealed    a host key under a passphrase refused as OpenSSH's sshd refuses
 #             it (sshd -t, beside the system's /usr/sbin/sshd)
@@ -88,7 +97,11 @@ xakpid=
 oakpid=
 xrkpid=
 orkpid=
-trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill_tree $xakpid; kill_tree $xrkpid; kill $bgpid ${ocertpid:-} ${oakpid:-} ${orkpid:-} 2>/dev/null; rm -rf "$fx"' EXIT
+apfxpid=
+apcxpid=
+apnxpid=
+apopids=
+trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill_tree $xakpid; kill_tree $xrkpid; kill_tree $apfxpid; kill_tree $apcxpid; kill_tree $apnxpid; kill $bgpid ${ocertpid:-} ${oakpid:-} ${orkpid:-} ${apopids:-} 2>/dev/null; chmod -R u+rwx "$fx" 2>/dev/null; rm -rf "$fx"' EXIT
 "$db/dropbearkey" -t ed25519 -f "$fx/hostkey" > /dev/null 2>&1
 "$db/dropbearkey" -t ed25519 -f "$fx/dbkey" > /dev/null 2>&1
 ssh-keygen -q -t ed25519 -N '' -C x-ssh-server -f "$fx/osshkey"
@@ -792,6 +805,135 @@ $rkcases
 CASES
 kill_tree $xrkpid
 kill $orkpid 2>/dev/null
+
+# authorized principals: x-ssh servers and OpenSSH's sshd trusting the
+# user CA, with no authorized keys: one pair reading
+# AuthorizedPrincipalsFile, written afresh for each case, one running
+# AuthorizedPrincipalsCommand, a link chosen for each case to /bin/sh
+# and the script it runs, and one whose AuthorizedPrincipalsCommandUser
+# is no one; each case run by OpenSSH's client against both, the output,
+# the status, the log's certificate and principals lines and what the
+# command was given compared
+mkdir -p "$fx/ap"
+fxr=$(cd "$fx" && pwd -P)
+ssh-keygen -q -t ed25519 -N '' -C p1 -f "$fx/ap/p1"
+ssh-keygen -q -s "$fx/uca" -I p1 -n ops,dev -z 11 "$fx/ap/p1.pub"
+ssh-keygen -q -t ed25519 -N '' -C p2 -f "$fx/ap/p2"
+ssh-keygen -q -s "$fx/uca" -I p2 -n "$user" -z 12 "$fx/ap/p2.pub"
+ssh-keygen -q -t ed25519 -N '' -C p3 -f "$fx/ap/p3"
+ssh-keygen -q -s "$fx/uca" -I p3 -n ops -O force-command='echo cert' "$fx/ap/p3.pub"
+printf '#!/bin/sh\n{ printf "%%s\\n" "$*"; env | cut -d= -f1 | sort | tr "\\n" " "; echo; printf "%%s|%%s|%%s|%%s|%%s\\n" "$PATH" "$USER" "$LOGNAME" "$HOME" "${LANG-}"; } >> %s/ap/args\ncat %s/ap/out\nexit "$(cat %s/ap/status)"\n' \
+	"$fx" "$fx" "$fx" > "$fx/ap/cmd"
+chmod +x "$fx/ap/cmd"
+ln -sfn /bin/sh "$fx/ap/run"
+apcmd="$fx/ap/run $fx/ap/cmd %u %i %s %t %T %f %F %U %h %k %K"
+apfx=$((port + 47)); apfo=$((port + 48))
+apcx=$((port + 49)); apco=$((port + 50))
+apnx=$((port + 51)); apno=$((port + 52))
+apserve() {
+	p=$1; shift
+	"$X" -l ssh -- sshd -D -e -f /dev/null -h "$fx/certhost" -p "$p" -o ListenAddress=127.0.0.1 -o PidFile=none \
+		-o AuthorizedKeysFile=none -o PasswordAuthentication=no -o TrustedUserCAKeys="$fx/uca.pub" -o LogLevel=VERBOSE "$@" \
+		> "$fx/x$p.log" 2>&1 &
+}
+apserve "$apfx" -o AuthorizedPrincipalsFile="$fx/ap/%u"; apfxpid=$!
+apserve "$apcx" -o AuthorizedPrincipalsCommand="$apcmd" -o AuthorizedPrincipalsCommandUser=%u; apcxpid=$!
+apserve "$apnx" -o AuthorizedPrincipalsCommand="$apcmd" -o AuthorizedPrincipalsCommandUser=x-ssh-no-such-user; apnxpid=$!
+for p in "$apfo" "$apco" "$apno"; do
+	printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s/certhost\nTrustedUserCAKeys %s/uca.pub\nAuthorizedKeysFile none\nPidFile none\nUsePAM no\nStrictModes no\nPerSourcePenalties no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel VERBOSE\n' \
+		"$p" "$fx" "$fx" > "$fx/o$p.conf"
+done
+printf 'AuthorizedPrincipalsFile %s/ap/%%u\n' "$fx" >> "$fx/o$apfo.conf"
+printf 'AuthorizedPrincipalsCommand %s\nAuthorizedPrincipalsCommandUser %%u\n' "$apcmd" >> "$fx/o$apco.conf"
+printf 'AuthorizedPrincipalsCommand %s\nAuthorizedPrincipalsCommandUser x-ssh-no-such-user\n' "$apcmd" >> "$fx/o$apno.conf"
+apopids=
+for p in "$apfo" "$apco" "$apno"; do
+	/usr/sbin/sshd -D -e -f "$fx/o$p.conf" > "$fx/o$p.log" 2>&1 &
+	apopids="$apopids $!"
+done
+for p in "$apfx" "$apcx" "$apnx"; do started "$fx/x$p.log" "$p"; done
+for p in "$apfo" "$apco" "$apno"; do started "$fx/o$p.log" "$p"; done
+# a log's certificate and principals lines from a line on, cut where
+# 10.5p1 cuts a line on standard error, 1021 bytes (master, after
+# 4a2b51b7b1, keeps the 1023 its log buffer holds, as x-ssh does), ports
+# and paths taken out
+aplines() {
+	tail -n "+$2" "$1" | tr -d '\r' \
+		| grep -E 'Refusing certificate|Accepted certificate|Accepted publickey|Authentication tried|authorized principals|AuthorizedPrincipalsCommand|principals:' \
+		| cut -c1-1021 \
+		| sed -e 's/ port [0-9]*//' -e "s|$fxr|FX|g" -e "s|$fx|FX|g"
+}
+# one case through an x-ssh server and OpenSSH's: compared, as NAME
+apcase() {
+	xl=$(($(wc -l < "$fx/x$1.log") + 1)); ol=$(($(wc -l < "$fx/o$2.log") + 1))
+	: > "$fx/ap/args"
+	xo=$(akrun "$1" "$4" "$fx/ap/$5"); xa=$(cat "$fx/ap/args")
+	: > "$fx/ap/args"
+	oo=$(akrun "$2" "$4" "$fx/ap/$5"); oa=$(cat "$fx/ap/args")
+	sleep 1
+	xg=$(aplines "$fx/x$1.log" "$xl"); og=$(aplines "$fx/o$2.log" "$ol")
+	if [ "$xo" = "$oo" ] && [ "$xg" = "$og" ] && [ "$xa" = "$oa" ]; then
+		echo "ok: principals -- $3: $(printf '%s' "$xo" | tr '\n' ' ') ($(printf '%s\n' "$xg" | grep -c .) log lines alike$([ -n "$xa" ] && echo ", the command given the same"))"
+	else
+		printf 'x-ssh:\n%s\n%s\n%s\nOpenSSH:\n%s\n%s\n%s\n' "$xo" "$xg" "$xa" "$oo" "$og" "$oa" > "$fx/client.err"
+		fail "principals: $3"
+	fi
+}
+case_args() {
+	case $1 in -tt*) echo "-tt 127.0.0.1 ${1#-tt }" ;; *) echo "127.0.0.1 $1" ;; esac
+}
+# NAME|the file: its lines, - for none, / a directory, %LINES unreadable|the certificate|the client's arguments
+apfcases="a principal listed|ops|p1|echo in
+none listed|nobody|p1|echo in
+the user's own name, not listed|ops|p2|echo in
+a comment, then from= taking the client|# ops^  from=\"127.0.0.1\" dev  # dev|p1|echo in
+from= refusing the client|from=\"10.0.0.0/8\" ops|p1|echo in
+a line whose options do not read, then one|nope ops^ops|p1|echo in
+command= forced|command=\"echo line\" ops|p1|echo asked
+command= against the certificate's force-command|command=\"echo line\" ops|p3|echo asked
+the certificate's force-command, the line's none|ops|p3|echo asked
+no-pty|no-pty ops|p1|-tt tty
+cert-authority, out of place|cert-authority ops|p1|echo in
+expiry-time past|expiry-time=\"20200101\" ops|p1|echo in
+the file missing|-|p1|echo in
+a directory|/|p1|echo in
+the file unreadable|%ops|p1|echo in"
+while IFS='|' read -r name lines cert args; do
+	f="$fx/ap/$user"
+	rm -rf "$f"
+	case $lines in
+		-) ;;
+		/) mkdir "$f" ;;
+		%*) printf '%s\n' "${lines#%}" > "$f"; chmod 000 "$f" ;;
+		*) printf '%s\n' "$lines" | tr '^' '\n' > "$f" ;;
+	esac
+	apcase "$apfx" "$apfo" "AuthorizedPrincipalsFile, $name" "$(case_args "$args")" "$cert"
+	chmod 600 "$f" 2>/dev/null
+done <<CASES
+$apfcases
+CASES
+rm -rf "$fx/ap/$user"
+# NAME|its output|its exit status|where the link points|the certificate|the client's arguments
+apccases="a principal printed|ops|0|/bin/sh|p1|echo in
+none printed|nobody|0|/bin/sh|p1|echo in
+the user's own name, not printed|ops|0|/bin/sh|p2|echo in
+options printed|command=\"echo line\" ops|0|/bin/sh|p1|echo asked
+an exit status of 1|ops|1|/bin/sh|p1|echo in
+a command root does not own|ops|0|$fx/ap/cmd|p1|echo in
+a command missing|ops|0|$fx/ap/none|p1|echo in"
+while IFS='|' read -r name out st to cert args; do
+	printf '%s\n' "$out" > "$fx/ap/out"
+	echo "$st" > "$fx/ap/status"
+	ln -sfn "$to" "$fx/ap/run"
+	apcase "$apcx" "$apco" "AuthorizedPrincipalsCommand, $name" "$(case_args "$args")" "$cert"
+done <<CASES
+$apccases
+CASES
+printf 'ops\n' > "$fx/ap/out"; echo 0 > "$fx/ap/status"; ln -sfn /bin/sh "$fx/ap/run"
+apcase "$apnx" "$apno" "AuthorizedPrincipalsCommandUser no one" "127.0.0.1 echo in" p1
+for p in $apfxpid $apcxpid $apnxpid; do kill_tree "$p"; done
+# shellcheck disable=SC2086
+kill $apopids 2>/dev/null
 
 # ssh-keygen -s: x-ssh's and OpenSSH's sign the same keys with the same
 # arguments, under one time zone: what each says, its status, and what

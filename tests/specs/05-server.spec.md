@@ -32,6 +32,9 @@ passwordauthentication yes
 pubkeyauthentication yes
 pubkeyacceptedalgorithms ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
 trustedusercakeys none
+authorizedprincipalsfile none
+authorizedprincipalscommand none
+authorizedprincipalscommanduser none
 revokedkeys none
 ciphers chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com
 macs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512
@@ -97,7 +100,7 @@ twice is refused in OpenSSH's words.
 subsystem sftp internal-sftp -R
 ```
 
-### authorized_keys files: %h and %u, a relative one under the home directory
+### authorized_keys files: %h, %u and %U, a relative one under the home directory
 
 ```ssh
 (def %kf (eval (lit %key-files) (module ssh/server)))
@@ -147,6 +150,77 @@ served lets no one in.
 ```
 ---
     ((#t #f #f) (#t #f () #t () #f))
+
+### authorized principals: the first line naming a principal, (LOC . OPTIONS)
+
+A `#` ends a line, and a line with a space within has its options
+before the last one; a line whose options do not read is passed over.
+
+```ssh
+(def %pl (eval (lit %principals-line) (module ssh/server)))
+(def %show (fn (_ r) (if (null? r) () (list (first r) (first (rest r)) (List ref 1 (rest r))))))
+(write (List map (fn (_ t) (%show (%pl t "f" (list "alice" "ops"))))
+  (list "bob\n  ops  # a comment\nalice"
+        "# all\n\ncommand=\"/bin/x y\",from=\"10.*\" alice"
+        "nope alice\nalice"
+        "alice\tops"
+        "x#alice")))
+```
+---
+    (("f:2" () ()) ("f:3" "/bin/x y" "10.*") ("f:2" () ()) () ())
+
+### AuthorizedPrincipalsCommand: split as argv_split splits it, written as argv_assemble writes it, its tokens expanded
+
+```ssh
+(def %as (eval (lit %argv-split) (module ssh/server)))
+(def %aa (eval (lit %argv-assemble) (module ssh/server)))
+(def %et (eval (lit %expand-tokens) (module ssh/server)))
+(write (list (%as "/bin/cmd -a 'b c' \"d\\\"e\" f\\ g h\\x")
+             (%as "/bin/cmd 'open")
+             (%aa (list "/bin/cmd" "b c" "d\"e" "h\\x"))
+             (%et "%u:%i:%%:%D." (list (pair "u" "jon") (pair "i" "id 1") (pair "D" "")))))
+```
+---
+    (("/bin/cmd" "-a" "b c" "d\"e" "f g" "h\\x") () "/bin/cmd \"b c\" d\\\"e h\\\\x" "jon:id 1:%:.")
+
+### AuthorizedPrincipalsCommand wants an absolute path, and AuthorizedPrincipalsCommandUser beside it
+
+```ssh
+(import ssh/server ssh-server-settings)
+(import ssh/config ssh-config-options)
+(def %ap
+  (fn (_ ls)
+    (guard (e (e msg))
+      ((fn (_ st) (List map (fn (_ k) (rest (List find (fn (_ p) (eq? (first p) k)) st))) (list (lit principals-file) (lit principals-command) (lit principals-user))))
+       (ssh-server-settings (ssh-config-options ls))))))
+(write (list (%ap (list "AuthorizedPrincipalsFile /etc/ssh/principals/%u" "AuthorizedPrincipalsCommand /bin/echo \"a b\" %u" "AuthorizedPrincipalsCommandUser nobody"))
+             (%ap (list "AuthorizedPrincipalsCommand none"))
+             (%ap (list "AuthorizedPrincipalsCommand bin/echo"))
+             (%ap (list "AuthorizedPrincipalsCommand /bin/echo"))))
+```
+---
+    (("/etc/ssh/principals/%u" "/bin/echo \"a b\" %u" "nobody") (() () ()) "command-line: line 1: AuthorizedPrincipalsCommand must be an absolute path" "AuthorizedPrincipalsCommand set without AuthorizedPrincipalsCommandUser")
+
+### a command root owns, in directories only root may write, is safe to run
+
+```ssh
+(def %up (eval (lit %unsafe-path) (module ssh/server)))
+(def %dn (eval (lit %dirname) (module ssh/server)))
+(import x/sys/file)
+(write (list (%up "/bin/sh" (File stat "/bin/sh")) (%dn "/a/b") (%dn "/a")))
+```
+---
+    (() "/a" "/")
+
+### %U is the user's uid
+
+```ssh
+(def %kf (eval (lit %key-files) (module ssh/server)))
+(import ssh/sys ssh-sys-me)
+(write (str=? (first (%kf (list "/k/%U") (ssh-sys-me) "/h")) (Str8 append "/k/" ((prim-ref (lit convert) (lit to)) (Sys getuid) (Type named STRING) 10))))
+```
+---
+    #t
 
 ## passwords
 

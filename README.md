@@ -159,7 +159,15 @@ nistp521), for host keys and user keys, at either end.
   lets no one in), TrustedUserCAKeys (a user certificate its CA signed
   lets its user in when a principal is the user's name, as OpenSSH's sshd checks it, its force-command, source-address and
   permit-pty, -port-forwarding and -agent-forwarding extensions held to,
-  each refusal logged in OpenSSH's words), RevokedKeys (files of public
+  each refusal logged in OpenSSH's words),
+  AuthorizedPrincipalsFile and AuthorizedPrincipalsCommand (once
+  either is set, a principal a line names stands in place of the user's
+  name, the line's options held to as authorized_keys's are; the file
+  expanded as AuthorizedKeysFile's is, and globbed; the command split
+  and its %C, %D, %U, %u, %h, %t, %T, %f, %F, %k, %K, %i and %s expanded
+  as OpenSSH's sshd does, run as AuthorizedPrincipalsCommandUser from a
+  path root owns that no one else may write, its output read as the
+  file's lines and taken on an exit status of 0), RevokedKeys (files of public
   keys, a line each: a key named, or a certificate whose key or CA is,
   is refused, logged as OpenSSH logs it; or KRLs, which revoke keys,
   their hashes, and certificates by serial or key id), PubkeyAcceptedAlgorithms,
@@ -296,7 +304,7 @@ container or x-os; where a connection has to be relied on, use OpenSSH.
   A certificate's CA signature is checked as it is read.
 - **Random bytes** are read from `/dev/urandom`.
 - **Not served:**
-  AuthorizedPrincipalsFile and AuthorizedPrincipalsCommand, certificates held by
+  AuthorizedKeysCommand, certificates held by
   x-ssh's ssh-agent, security-key (`sk-`) key types,
   hostbased and GSSAPI authentication, keyboard-interactive at the
   server (OpenSSH's serves it only through PAM or BSD auth),

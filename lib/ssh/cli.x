@@ -107,6 +107,7 @@
             (Opts arg "-P" "passphrase" "The old passphrase")
             (Opts flag "-p" "Change the passphrase, rewriting the file in OpenSSH's format")
             (Opts flag "-Q" "Check the public keys of the files named against -f's KRL")
+            (Opts flag "-N" "Add a certificate past its end too")
             (Opts flag "-q" "Quiet")
             (Opts arg "-R" "hostname" "Remove hostname's keys from known_hosts")
             (Opts arg "-s" "ca_key" "Certify each public key file named by the CA key ca_key; with -k, the CA of the certificates revoked, none for any")
@@ -168,12 +169,15 @@
             (Opts arg "-P" "allowed_providers" "PKCS#11 providers allowed (none is served)")
             (Opts flag "-s" "Print sh's commands")
             (Opts arg "-t" "life" "The lifetime of a key added without one, as 90, 30m or 1h30m")))
-    (%row (lit add) "ssh-add" "adds keys to the agent" "[-DdLlqXx] [-t life] [file ...]"
-      (list (Opts flag "-D" "Delete all the agent's keys")
+    (%row (lit add) "ssh-add" "adds keys to the agent" "[-CDdkLlNqXx] [-t life] [file ...]"
+      (list (Opts flag "-C" "Only certificates: add or delete the files' certificates, not their keys")
+            (Opts flag "-D" "Delete all the agent's keys")
             (Opts flag "-d" "Delete the keys of the files named, or the default ones")
             (Opts arg "-E" "fingerprint_hash" "The fingerprint hash: sha256, the one served")
+            (Opts flag "-k" "Only keys: add or delete the files' keys, not their certificates")
             (Opts flag "-L" "List the agent's public keys")
             (Opts flag "-l" "List the agent's keys' fingerprints")
+            (Opts flag "-N" "Add a certificate past its end too")
             (Opts flag "-q" "Quiet")
             (Opts arg "-t" "life" "The lifetime of the keys added, as 90, 30m or 1h30m")
             (Opts flag "-X" "Unlock the agent")
@@ -247,9 +251,9 @@
       ((not (null? ops)) (plan (lit command)))
       (#t (plan (lit daemon))))))
 
-; ssh-add's line: (add (ACTION FILES LIFE QUIET) 0), ACTION list (-l),
-; public (-L), delete-all (-D), lock (-x), unlock (-X), delete (-d) or
-; add.
+; ssh-add's line: (add (ACTION FILES LIFE QUIET ONLY NOEXPIRE) 0),
+; ACTION list (-l), public (-L), delete-all (-D), lock (-x), unlock (-X),
+; delete (-d) or add; ONLY key (-k), cert (-C) or (); NOEXPIRE -N.
 (def %add-plan
   (fn (_ o decl)
     (def life (%life o))
@@ -258,7 +262,8 @@
             (list (match ((Opts on? o "-l") (lit list)) ((Opts on? o "-L") (lit public)) ((Opts on? o "-D") (lit delete-all))
                          ((Opts on? o "-x") (lit lock)) ((Opts on? o "-X") (lit unlock)) ((Opts on? o "-d") (lit delete))
                          (#t (lit add)))
-                  (Opts operands o) life (Opts on? o "-q"))
+                  (Opts operands o) life (Opts on? o "-q")
+                  (match ((Opts on? o "-k") (lit key)) ((Opts on? o "-C") (lit cert)) (#t ())) (Opts on? o "-N"))
             0))))
 
 (def %value (fn (_ o flag) (if (Opts on? o flag) (Opts value o flag) ())))

@@ -25,14 +25,19 @@
 ;   22 LOCK, 23 UNLOCK        string passphrase
 ;
 ; each answered 6 SUCCESS, or 5 FAILURE where it has no answer of its
-; own -- an extension, a confirm constraint, a type not served among
-; them.  A locked agent lists no keys, and signs and adds none.  Flags 2
-; and 4 ask an RSA key for rsa-sha2-256 and rsa-sha2-512; neither, the
-; SHA-1 ssh-rsa, is refused, as the client's signatures refuse it.
+; own -- an extension, a confirm constraint, a type not served or a key
+; that does not read among them.  A locked agent lists no keys, and
+; signs and adds none.  Flags 2 and 4 ask an RSA key for rsa-sha2-256
+; and rsa-sha2-512; neither, the SHA-1 ssh-rsa, is refused, as the
+; client's signatures refuse it.
 ;
 ; The private fields are those of an OpenSSH key file's private section:
 ; Ed25519's public key and its 64-byte secret (seed, then public key);
 ; RSA's mpint n, e, d, iqmp, p, q; ECDSA's curve, point and mpint d.
+; A certificate (TYPE-cert-v01@openssh.com) carries the certificate in
+; their place, then the fields its key does not: Ed25519's public key
+; and secret, RSA's d, iqmp, p, q, ECDSA's d.  A certificate signs as
+; its key: ssh-ed25519, ecdsa-sha2-*, rsa-sha2-256 or rsa-sha2-512.
 
 (module ssh/agent)
 
@@ -45,7 +50,7 @@
 (import ssh/bytes ssh-out ssh-put-byte ssh-put-uint32 ssh-put-bytes ssh-put-string ssh-put-text ssh-put-mpint ssh-out-run
   ssh-in ssh-in-left ssh-in-buf ssh-get-byte ssh-get-uint32 ssh-get-string ssh-get-text ssh-copy)
 (import ssh/pubkey ssh-pubkey-of ssh-pubkey-of-line ssh-pubkey-blob ssh-pubkey-type ssh-pubkey-label ssh-pubkey-bits
-  ssh-pubkey-base64 ssh-identity-sign ssh-ecdsa-curve)
+  ssh-pubkey-base64 ssh-identity-sign ssh-ecdsa-curve ssh-pubkey-cert? ssh-pubkey-cert ssh-pubkey-plain)
 (import ssh/transport ssh-random)
 (import ssh/sftp ssh-sftp-reader ssh-sftp-take! ssh-sftp-write-all)
 (import ssh/keygen ssh-blob-fingerprint)
@@ -119,44 +124,75 @@
 
 ; A key's private fields, as ADD_IDENTITY carries them from its type on,
 ; read from in over buf as an identity (KEY SECRET COMMENT): its public
-; blob built from them, its secret ssh/pubkey's, regions of buf.
+; blob built from them, its secret ssh/pubkey's, regions of buf.  A
+; certificate's type is followed by the certificate, then only the
+; private fields its key does not carry: Ed25519's public key again and
+; its secret, RSA's d, iqmp, p, q, ECDSA's d.
 (def ssh-agent-read-identity
   (fn (_ in buf)
     (def type (ssh-get-text in))
+    (if (%cert-type? type) (%read-cert-identity in buf type)
+      (do (def reg (fn (_ r) (list buf (first r) (rest r))))
+          (def blob (ssh-out))
+          (ssh-put-text blob type)
+          (def secret
+            (match
+              ((str=? type "ssh-ed25519")
+                (do (def pub (ssh-get-string in))
+                    (def sk (ssh-get-string in))
+                    (unless (if (= (rest pub) 32) (= (rest sk) 64) #f) (Err raise 'value "an Ed25519 key of the wrong size" ()))
+                    (ssh-put-string blob buf (first pub) 32)
+                    (ssh-copy buf (first sk) 32)))
+              ((str=? type "ssh-rsa")
+                (do (def n (ssh-get-string in)) (def e (ssh-get-string in)) (def d (ssh-get-string in))
+                    (def iqmp (ssh-get-string in)) (def p (ssh-get-string in)) (def q (ssh-get-string in))
+                    (ssh-put-string blob buf (first e) (rest e))
+                    (ssh-put-string blob buf (first n) (rest n))
+                    (list (reg n) (reg d) (reg e) (reg iqmp) (reg p) (reg q))))
+              ((%ecdsa-type? type)
+                (do (def curve (ssh-get-text in)) (def q (ssh-get-string in)) (def d (ssh-get-string in))
+                    (ssh-put-text blob curve)
+                    (ssh-put-string blob buf (first q) (rest q))
+                    (list (ssh-ecdsa-curve curve) (reg d))))
+              (#t (Err raise 'value (Str8 append "a key of a type not served: " type) ()))))
+          (def br (ssh-out-run blob))
+          (list (ssh-pubkey-of (first br) 0 (rest br)) secret (ssh-get-text in))))))
+
+(def %cert-suffix "-cert-v01@openssh.com")
+(def %cert-type? (fn (_ t) (not (null? (Str8 index-of %cert-suffix t)))))
+
+; A certificate's identity, after its type: the certificate read as any
+; is, its CA signature checked, then its key's private fields.
+(def %read-cert-identity
+  (fn (_ in buf type)
+    (def cb (ssh-get-string in))
+    (def cert (ssh-pubkey-of (ssh-copy buf (first cb) (rest cb)) 0 (rest cb)))
+    (unless (str=? (ssh-pubkey-type cert) type) (Err raise 'value "a certificate not of its type" ()))
     (def reg (fn (_ r) (list buf (first r) (rest r))))
-    (def blob (ssh-out))
-    (ssh-put-text blob type)
     (def secret
       (match
-        ((str=? type "ssh-ed25519")
+        ((eq? (first cert) (lit ed25519))
           (do (def pub (ssh-get-string in))
               (def sk (ssh-get-string in))
               (unless (if (= (rest pub) 32) (= (rest sk) 64) #f) (Err raise 'value "an Ed25519 key of the wrong size" ()))
-              (ssh-put-string blob buf (first pub) 32)
+              (unless (str=? (ssh-copy buf (first pub) 32) (List ref 2 cert)) (Err raise 'value "a certificate not of its key" ()))
               (ssh-copy buf (first sk) 32)))
-        ((str=? type "ssh-rsa")
-          (do (def n (ssh-get-string in)) (def e (ssh-get-string in)) (def d (ssh-get-string in))
-              (def iqmp (ssh-get-string in)) (def p (ssh-get-string in)) (def q (ssh-get-string in))
-              (ssh-put-string blob buf (first e) (rest e))
-              (ssh-put-string blob buf (first n) (rest n))
-              (list (reg n) (reg d) (reg e) (reg iqmp) (reg p) (reg q))))
-        ((%ecdsa-type? type)
-          (do (def curve (ssh-get-text in)) (def q (ssh-get-string in)) (def d (ssh-get-string in))
-              (ssh-put-text blob curve)
-              (ssh-put-string blob buf (first q) (rest q))
-              (list (ssh-ecdsa-curve curve) (reg d))))
-        (#t (Err raise 'value (Str8 append "a key of a type not served: " type) ()))))
-    (def br (ssh-out-run blob))
-    (list (ssh-pubkey-of (first br) 0 (rest br)) secret (ssh-get-text in))))
+        ((eq? (first cert) (lit rsa))
+          (do (def d (ssh-get-string in)) (def iqmp (ssh-get-string in)) (def p (ssh-get-string in)) (def q (ssh-get-string in))
+              (list (List ref 3 cert) (reg d) (List ref 2 cert) (reg iqmp) (reg p) (reg q))))
+        (#t (list (ssh-ecdsa-curve (List ref 2 cert)) (reg (ssh-get-string in))))))
+    (list cert secret (ssh-get-text in))))
 
 ; An identity's private fields put as ADD_IDENTITY carries them, comment
-; after.
+; after; a certificate's as %read-cert-identity reads them.
 (def %put-identity
   (fn (_ out id comment)
     (def key (first id))
     (def secret (List ref 1 id))
+    (def cert (ssh-pubkey-cert? key))
     (def mp (fn (_ r) (ssh-put-mpint out (first r) (List ref 1 r) (List ref 2 r))))
     (ssh-put-text out (ssh-pubkey-type key))
+    (when cert (%put-region out (ssh-pubkey-blob key)))
     (match
       ((eq? (first key) (lit ed25519))
         (do (def pub (List ref 2 key))
@@ -166,10 +202,11 @@
             (ssh-put-bytes out pub 0 32)))
       ; (N D E IQMP P Q) as the wire orders them, n e d iqmp p q
       ((eq? (first key) (lit rsa))
-        (List for-each (fn (_ i) (mp (List ref i secret))) (list 0 2 1 3 4 5)))
+        (List for-each (fn (_ i) (mp (List ref i secret))) (if cert (list 1 3 4 5) (list 0 2 1 3 4 5))))
       (#t
-        (do (ssh-put-text out (List ref 2 key))
-            (%put-region out (List ref 3 key))
+        (do (unless cert
+              (do (ssh-put-text out (List ref 2 key))
+                  (%put-region out (List ref 3 key))))
             (mp (List ref 1 secret)))))
     (ssh-put-text out comment)))
 
@@ -202,7 +239,7 @@
 (def %sign-alg
   (fn (_ key flags)
     (match
-      ((not (eq? (first key) (lit rsa))) (ssh-pubkey-type key))
+      ((not (eq? (first key) (lit rsa))) (ssh-pubkey-type (ssh-pubkey-plain key)))
       ((= (& flags %RSA-SHA2-512) %RSA-SHA2-512) "rsa-sha2-512")
       ((= (& flags %RSA-SHA2-256) %RSA-SHA2-256) "rsa-sha2-256")
       (#t ()))))
@@ -243,8 +280,8 @@
                   out))))
       ((if (= type %ADD-IDENTITY) #t (= type %ADD-CONSTRAINED))
         (if locked (%code %FAILURE)
-          (do (def id (ssh-agent-read-identity in buf))
-              (def life (%constraints in (%ref a 3)))
+          (do (def id (guard (e ()) (ssh-agent-read-identity in buf)))
+              (def life (if (null? id) (lit refused) (%constraints in (%ref a 3))))
               (if (eq? life (lit refused)) (%code %FAILURE)
                 (do (%set a 0 (List append (%without a (ssh-pubkey-blob (first id)))
                                 (list (pair id (if (null? life) () (+ (Sys now) life))))))
@@ -531,9 +568,26 @@
            ((fn (_ id) (if (eq? id (lit wrong)) (self (Str8 append "Bad passphrase, try again for " path ": ")) id)) (try typed))))
        (Str8 append "Enter passphrase for " path ": ")))))
 
-; One key file added; whether it was.
+; A line ssh-add logs, as OpenSSH's log does on standard error.
+(def %log (fn (_ t) (%say 2 (Str8 append t "\r\n"))))
+
+; The grace past a certificate's end ssh-add still adds it within, and
+; the lifetime it gives it: OpenSSH's CERT_EXPIRY_GRACE.
+(def %grace 300)
+(def %cert-life
+  (fn (_ cert life)
+    (def before (List ref 5 (ssh-pubkey-cert cert)))
+    (def now (Sys now))
+    (match
+      ((= before 9223372036854775807) life)
+      ((> now (+ before %grace)) (lit expired))
+      (#t ((fn (_ n) (if (null? life) n (if (< life n) life n))) (- (+ before %grace) now))))))
+
+; One key file added, and PATH-cert.pub's certificate of its key after it
+; when there is one; whether the key was.  ONLY is key (-k), cert (-C)
+; or (); NOEXPIRE (-N) adds a certificate past its end.
 (def %add-file
-  (fn (_ fd path life quiet)
+  (fn (_ fd path life quiet only noexpire)
     (if (not (File exists? path))
       (do (%say 2 (Str8 append path ": No such file or directory\n")) #f)
       (do (def id (guard (e (do (%say 2 (Str8 append "Error loading key \"" path "\": invalid format\n")) (lit bad)))
@@ -543,38 +597,88 @@
             ((null? id) #f)
             (#t
               (do (def comment (if (%unset? (List ref 2 id)) path (List ref 2 id)))
-                  (if (ssh-agent-add? fd id comment life)
-                    (do (unless quiet
-                          (do (%say 2 (Str8 append "Identity added: " path " (" comment ")\n"))
-                              (unless (null? life) (%say 2 (Str8 append "Lifetime set to " (%timeframe life) "\n")))))
-                        #t)
-                    (do (%say 2 (Str8 append "Could not add identity \"" path "\": agent refused operation\n")) #f)))))))))
+                  (def ok
+                    (if (eq? only (lit cert)) #f
+                      (if (ssh-agent-add? fd id comment life)
+                        (do (unless quiet
+                              (do (%say 2 (Str8 append "Identity added: " path " (" comment ")\n"))
+                                  (unless (null? life) (%say 2 (Str8 append "Lifetime set to " (%timeframe life) "\n")))))
+                            #t)
+                        (do (%say 2 (Str8 append "Could not add identity \"" path "\": agent refused operation\n")) #f))))
+                  (unless (eq? only (lit key)) (%add-cert fd path id comment life quiet noexpire))
+                  ok)))))))
+
+; PATH-cert.pub added as a certificate of the identity id opened.  One
+; that does not read is passed over without a word, as OpenSSH's is: its
+; sshkey_load_public calls any file it reads no key from missing.
+(def %add-cert
+  (fn (_ fd path id comment life quiet noexpire)
+    (def cpath (Str8 append path "-cert.pub"))
+    (def cert (if (not (File exists? cpath)) ()
+                (guard (e ())
+                  (def k (first (%public-line cpath)))
+                  (if (if (null? k) #t (not (ssh-pubkey-cert? k))) (Err raise 'value "invalid format" ()) k))))
+    (match
+      ((null? cert) ())
+      ((not (str=? (ssh-pubkey-base64 (ssh-pubkey-plain cert)) (ssh-pubkey-base64 (first id))))
+        (%log (Str8 append "Certificate " cpath " does not match private key " path)))
+      (#t
+        (do (def clife (if noexpire life (%cert-life cert life)))
+            (def kid (List ref 2 (ssh-pubkey-cert cert)))
+            (match
+              ((eq? clife (lit expired)) (%log (Str8 append "Certificate " cpath " has already expired; ignored")))
+              ((ssh-agent-add? fd (list cert (List ref 1 id) comment) comment clife)
+                (unless quiet
+                  (do (%say 2 (Str8 append "Certificate added: " cpath " (" kid ")\n"))
+                      (unless (null? clife) (%say 2 (Str8 append "Lifetime set to " (%timeframe clife) "\n"))))))
+              (#t (%log (Str8 append "Certificate " cpath " (" kid ") add failed: agent refused operation")))))))))
+
+; A public key file's key and comment: (KEY . COMMENT), KEY () for a line
+; that does not read.
+(def %public-line
+  (fn (_ pub)
+    (def fd (File open pub (lit rdonly)))
+    (def buf ((prim-ref (lit str) (lit make)) 16384))
+    (def n (File read fd buf 16384))
+    (File close fd)
+    (def line (first (Str8 split "\n" (Str8 sub 0 n buf))))
+    (def ws (List filter (fn (_ w) (> (Str8 length w) 0)) (Str8 split " " line)))
+    (pair (ssh-pubkey-of-line (first ws) (List ref 1 ws)) (Str8 join " " (List drop 2 ws)))))
 
 ; A key file's public key and comment, as ssh-add -d reads it: from
 ; PATH.pub when there is one, else from the key file.
 (def %public-of
   (fn (_ path)
     (def pub (Str8 append path ".pub"))
-    (if (File exists? pub)
-      (do (def fd (File open pub (lit rdonly)))
-          (def buf ((prim-ref (lit str) (lit make)) 16384))
-          (def n (File read fd buf 16384))
-          (File close fd)
-          (def line (first (Str8 split "\n" (Str8 sub 0 n buf))))
-          (def ws (List filter (fn (_ w) (> (Str8 length w) 0)) (Str8 split " " line)))
-          (pair (ssh-pubkey-of-line (first ws) (List ref 1 ws)) (Str8 join " " (List drop 2 ws))))
+    (if (File exists? pub) (%public-line pub)
       (pair (ssh-pubkey-of-key-file path)
             (if (ssh-key-file-sealed? path) "" (guard (e "") (ssh-key-comment-of-file path)))))))
 
+(def %remove-one
+  (fn (_ fd key comment path quiet)
+    (if (ssh-agent-remove? fd key)
+      (do (unless quiet (%say 2 (Str8 append "Identity removed: " path " " (ssh-pubkey-label key) " (" comment ")\n"))) #t)
+      (do (%say 2 (Str8 append "Could not remove identity \"" path "\": agent refused operation\n")) #f))))
+
+; One key file's key removed, and PATH-cert.pub's certificate after it;
+; whether either was.  ONLY as %add-file's.
 (def %remove-file
-  (fn (_ fd path quiet)
+  (fn (_ fd path quiet only)
     (def p (guard (e ()) (%public-of path)))
-    (match
-      ((if (null? p) #t (null? (first p)))
-        (do (%say 2 (Str8 append "Bad key file " path "\n")) #f))
-      ((ssh-agent-remove? fd (first p))
-        (do (unless quiet (%say 2 (Str8 append "Identity removed: " path " " (ssh-pubkey-label (first p)) " (" (rest p) ")\n"))) #t))
-      (#t (do (%say 2 (Str8 append "Could not remove identity \"" path "\": agent refused operation\n")) #f)))))
+    (if (if (null? p) #t (null? (first p)))
+      (do (%say 2 (Str8 append "Bad key file " path "\n")) #f)
+      (do (def key (first p))
+          (def want (match ((null? only) #t) ((eq? only (lit key)) (not (ssh-pubkey-cert? key))) (#t (ssh-pubkey-cert? key))))
+          (def ok (if want (%remove-one fd key (rest p) path quiet) #f))
+          (def cpath (Str8 append path "-cert.pub"))
+          (def c (if (if (eq? only (lit key)) #t (not (File exists? cpath))) ()
+                   (guard (e ())
+                     ((fn (_ c) (if (null? (first c)) (Err raise 'value "invalid format" ()) c)) (%public-line cpath)))))
+          (match
+            ((null? c) ok)
+            ((not (str=? (ssh-pubkey-base64 (ssh-pubkey-plain (first c))) (ssh-pubkey-base64 (ssh-pubkey-plain key))))
+              (do (%log (Str8 append "Certificate " cpath " does not match private key " path)) (Sys exit 255)))
+            (#t (if (%remove-one fd (first c) (rest c) cpath quiet) #t ok)))))))
 
 ; -l and -L: each key's fingerprint line or public line.
 (def %list
@@ -587,7 +691,7 @@
               (def comment (if (%unset? (List ref 1 k)) "no comment" (List ref 1 k)))
               (%say 1 (if public
                         (Str8 append (ssh-pubkey-type key) " " (ssh-pubkey-base64 key) " " (List ref 1 k) "\n")
-                        (Str8 append (%num (ssh-pubkey-bits key)) " " (ssh-blob-fingerprint (ssh-pubkey-blob key)) " " comment
+                        (Str8 append (%num (ssh-pubkey-bits key)) " " (ssh-blob-fingerprint (ssh-pubkey-blob (ssh-pubkey-plain key))) " " comment
                                      " (" (ssh-pubkey-label key) ")\n"))))
             keys)
           0))))
@@ -603,14 +707,16 @@
       ((ssh-agent-lock? fd lock p1) (do (%say 2 (if lock "Agent locked.\n" "Agent unlocked.\n")) 0))
       (#t (do (%say 2 (if lock "Failed to lock agent.\n" "Failed to unlock agent.\n")) 1)))))
 
-; ssh-add's line done: (ACTION FILES LIFE QUIET), ACTION add, delete,
-; delete-all, list, public, lock or unlock.
+; ssh-add's line done: (ACTION FILES LIFE QUIET ONLY NOEXPIRE), ACTION
+; add, delete, delete-all, list, public, lock or unlock.
 (def ssh-add-main
   (fn (_ what)
     (def action (List ref 0 what))
     (def files (List ref 1 what))
     (def life (List ref 2 what))
     (def quiet (List ref 3 what))
+    (def only (List ref 4 what))
+    (def noexpire (List ref 5 what))
     (def fd (guard (e (do (%say 2 (Str8 append (guard (x "agent") (e msg)) "\n")) ())) (ssh-agent-connect ())))
     (if (null? fd) 2
       (match
@@ -625,7 +731,7 @@
         (#t
           (do (def home (Str8 append (Sys getenv "HOME") "/.ssh/"))
               (def paths (if (null? files) (List filter File exists? (List map (fn (_ f) (Str8 append home f)) %default-keys)) files))
-              (def one (if (eq? action (lit delete)) (fn (_ p) (%remove-file fd p quiet)) (fn (_ p) (%add-file fd p life quiet))))
+              (def one (if (eq? action (lit delete)) (fn (_ p) (%remove-file fd p quiet only)) (fn (_ p) (%add-file fd p life quiet only noexpire))))
               (def ok (List map one paths))
               (if (if (null? ok) #f (List all? (fn (_ x) x) ok)) 0 1)))))))
 

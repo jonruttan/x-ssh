@@ -245,18 +245,21 @@ nistp521), for host keys and user keys, at either end.
   directory, `%u` the user), `-R` refuses every request that would change
   a file; `-e`, `-f` and `-l` are taken, and nothing is logged.
 - `ssh-agent`: OpenSSH's agent protocol on a unix-domain socket (`-a`,
-  by default `~/.ssh/agent/s.*`): keys added, listed, signed with,
-  removed, and the agent locked under a password; a key's lifetime from
-  ssh-add or `-t`.  It detaches and prints the variables' lines, sh's
-  (`-s`) or csh's (`-c`, or a SHELL ending in csh); `-D` stays in the
-  foreground, `-d` traces too; with a command it runs the command with
-  the variables set and ends when it does; `-k` ends the agent
-  SSH_AGENT_PID names.
+  by default `~/.ssh/agent/s.*`): keys and certificates added, listed,
+  signed with, removed, and the agent locked under a password; a key's
+  lifetime from ssh-add or `-t`.  It detaches and prints the variables'
+  lines, sh's (`-s`) or csh's (`-c`, or a SHELL ending in csh); `-D`
+  stays in the foreground, `-d` traces too; with a command it runs the
+  command with the variables set and ends when it does; `-k` ends the
+  agent SSH_AGENT_PID names.
 - `ssh-add`: keys added to the agent SSH_AUTH_SOCK names, the files
-  named or `~/.ssh/id_*`, a sealed one's passphrase asked for; `-t`
-  their lifetime, `-l` and `-L` the agent's keys, `-d` and `-D` removal,
-  `-x` and `-X` the lock, `-q` quiet.  OpenSSH's agent and ssh-add work
-  with either.
+  named or `~/.ssh/id_*`, a sealed one's passphrase asked for, and each
+  file's certificate, `FILE-cert.pub`, added beside its key and removed
+  with it; one past its end is passed over and one ending sooner lives
+  until it ends.  `-t` their lifetime, `-k` keys alone, `-C`
+  certificates alone, `-N` a certificate past its end added too, `-l`
+  and `-L` the agent's keys, `-d` and `-D` removal, `-x` and `-X` the
+  lock, `-q` quiet.  OpenSSH's agent and ssh-add work with either.
 - `-V` on each but ssh-keygen, whose `-V` is a certificate's validity
   as OpenSSH's is, and `--help` from its option declaration.
 
@@ -304,8 +307,7 @@ container or x-os; where a connection has to be relied on, use OpenSSH.
   A certificate's CA signature is checked as it is read.
 - **Random bytes** are read from `/dev/urandom`.
 - **Not served:**
-  AuthorizedKeysCommand, certificates held by
-  x-ssh's ssh-agent, security-key (`sk-`) key types,
+  AuthorizedKeysCommand, security-key (`sk-`) key types,
   hostbased and GSSAPI authentication, keyboard-interactive at the
   server (OpenSSH's serves it only through PAM or BSD auth),
   IPv6, and a proxy client's agent forwarding, which

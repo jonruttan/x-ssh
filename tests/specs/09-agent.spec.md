@@ -86,3 +86,59 @@ here.
 ```
 ---
     (6 1 0)
+
+### a certificate added with its key's private fields: listed, signing as its key; one of another key refused
+
+```ssh
+(import ssh/keygen ssh-identity-make)
+(import ssh/bytes ssh-out ssh-put-byte ssh-put-uint32 ssh-put-string ssh-put-text ssh-put-bytes ssh-out-run ssh-in ssh-in-buf ssh-get-byte ssh-get-uint32 ssh-get-string ssh-get-text)
+(import ssh/pubkey ssh-pubkey-blob ssh-pubkey-verify? ssh-pubkey-certify ssh-pubkey-type ssh-pubkey-of)
+(def %ag (fn (_ s) (eval s (module ssh/agent))))
+(def a ((%ag (lit %agent)) #f ()))
+(def call
+  (fn (_ type fill)
+    (def o (ssh-out)) (ssh-put-byte o type) (fill o)
+    (def r (ssh-out-run o))
+    (def reply (ssh-out-run ((%ag (lit %answer)) a (first r) (rest r))))
+    (ssh-in (first reply) 0 (rest reply))))
+(def ca (ssh-identity-make "ed25519" 256))
+(def nonce (Str8 append "0123456789abcdef" "0123456789abcdef"))
+(def certify (fn (_ id) (ssh-pubkey-certify (first id) ca 1 1 "kid" (list "jon") 0 -1 () () nonce)))
+(def k1 (ssh-identity-make "ed25519" 256))
+(def k2 (ssh-identity-make "ecdsa" 256))
+(def c1 (list (certify k1) (List ref 1 k1) ""))
+(def c2 (list (certify k2) (List ref 1 k2) ""))
+(def add (fn (_ id comment) (ssh-get-byte (call 17 (fn (_ o) ((%ag (lit %put-identity)) o id comment))))))
+(def listed
+  (fn (_)
+    (def in (call 11 (fn (_ o) ())))
+    (ssh-get-byte in)
+    ((fn (self k acc)
+       (if (= k 0) (List reverse acc)
+         (do (def b (ssh-get-string in))
+             (def key (ssh-pubkey-of (ssh-in-buf in) (first b) (rest b)))
+             (self (- k 1) (pair (list (ssh-pubkey-type key) (ssh-get-text in)) acc)))))
+     (ssh-get-uint32 in) ())))
+(def signed
+  (fn (_ id plain)
+    (def in (call 13 (fn (_ o) ((fn (_ b) (ssh-put-string o (first b) (List ref 1 b) (List ref 2 b))) (ssh-pubkey-blob (first id)))
+                               (ssh-put-text o "abc") (ssh-put-uint32 o 0))))
+    (ssh-get-byte in)
+    (def s (ssh-get-string in))
+    (def sig (list (ssh-in-buf in) (first s) (rest s)))
+    (list (ssh-get-text (ssh-in (ssh-in-buf in) (first s) (rest s))) (ssh-pubkey-verify? (first plain) sig (list "abc" 0 3)))))
+; c1's certificate with another key's public key and secret: refused
+(def k3 (ssh-identity-make "ed25519" 256))
+(def wrong
+  (guard (e 5)
+    (ssh-get-byte
+      (call 17 (fn (_ o)
+                 (ssh-put-text o "ssh-ed25519-cert-v01@openssh.com")
+                 ((fn (_ b) (ssh-put-string o (first b) (List ref 1 b) (List ref 2 b))) (ssh-pubkey-blob (first c1)))
+                 (ssh-put-string o (List ref 2 (first k3)) 0 32)
+                 (ssh-put-uint32 o 64) (ssh-put-bytes o (List ref 1 k3) 0 32) (ssh-put-bytes o (List ref 2 (first k3)) 0 32)
+                 (ssh-put-text o "x"))))))
+(write (list (add k1 "k1") (add c1 "c1") (add c2 "c2") (listed) (signed c1 k1) (signed c2 k2) wrong))
+```
+---
+    (6 6 6 (("ssh-ed25519" "k1") ("ssh-ed25519-cert-v01@openssh.com" "c1") ("ecdsa-sha2-nistp256-cert-v01@openssh.com" "c2")) ("ssh-ed25519" #t) ("ecdsa-sha2-nistp256" #t) 5)

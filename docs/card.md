@@ -115,7 +115,8 @@ x -l ssh -- sshd -t -h /nosuch 2>&1 | sed 1q -> Unable to load host key: /nosuch
 | `ssh-agent`            | start one; it prints `SSH_AUTH_SOCK` for the shell |
 | `ssh-agent COMMAND`    | run COMMAND with one, ended when it ends         |
 | `ssh-agent -k`         | end the one `SSH_AGENT_PID` names                |
-| `ssh-add [FILE]`       | add a key, or `~/.ssh/id_*`                      |
+| `ssh-add [FILE]`       | add a key and its `-cert.pub`, or `~/.ssh/id_*`  |
+| `ssh-add -k` `-C`      | keys alone; certificates alone                   |
 | `ssh-add -l` `-L`      | the agent's keys; their public lines             |
 | `ssh-add -d FILE` `-D` | remove one; all                                  |
 | `ssh-add -t SECONDS`   | a key's lifetime                                 |

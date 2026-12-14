@@ -301,14 +301,15 @@ Run 'x -l ssh -- <program>' with one of these programs:
 
 ## ssh-add
 
-### the action: add, -l, -L, -d, -D, -x, -X; the files, -t's lifetime and -q
+### the action: add, -l, -L, -d, -D, -x, -X; the files, -t's lifetime, -q, -k or -C, and -N
 
 ```ssh
 (write (List map (fn (_ l) (first (rest (ssh-plan (pair "ssh-add" l)))))
-  (list () (list "-t" "30m" "k1" "k2") (list "-l") (list "-L") (list "-q" "-d" "k1") (list "-D") (list "-x") (list "-X"))))
+  (list () (list "-t" "30m" "k1" "k2") (list "-l") (list "-L") (list "-q" "-d" "k1") (list "-D") (list "-x") (list "-X")
+        (list "-k" "k1") (list "-C" "-N" "k1") (list "-d" "-C" "k1"))))
 ```
 ---
-    (('add () () #f) ('add ("k1" "k2") 1800 #f) ('list () () #f) ('public () () #f) ('delete ("k1") () #t) ('delete-all () () #f) ('lock () () #f) ('unlock () () #f))
+    (('add () () #f () #f) ('add ("k1" "k2") 1800 #f () #f) ('list () () #f () #f) ('public () () #f () #f) ('delete ("k1") () #t () #f) ('delete-all () () #f () #f) ('lock () () #f () #f) ('unlock () () #f () #f) ('add ("k1") () #f 'key #f) ('add ("k1") () #f 'cert #t) ('delete ("k1") () #f 'cert #f))
 
 ## main
 

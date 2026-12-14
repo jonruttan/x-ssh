@@ -142,3 +142,37 @@ here.
 ```
 ---
     (6 6 6 (("ssh-ed25519" "k1") ("ssh-ed25519-cert-v01@openssh.com" "c1") ("ecdsa-sha2-nistp256-cert-v01@openssh.com" "c2")) ("ssh-ed25519" #t) ("ecdsa-sha2-nistp256" #t) 5)
+
+### a key added again keeps its place and takes the new comment; both RSA flags sign rsa-sha2-256
+
+```ssh
+(import ssh/keygen ssh-identity-make)
+(import ssh/bytes ssh-out ssh-put-byte ssh-put-uint32 ssh-put-string ssh-put-text ssh-out-run ssh-in ssh-in-buf ssh-get-byte ssh-get-uint32 ssh-get-string ssh-get-text)
+(import ssh/pubkey ssh-pubkey-blob)
+(def %ag (fn (_ s) (eval s (module ssh/agent))))
+(def a ((%ag (lit %agent)) #f ()))
+(def call
+  (fn (_ type fill)
+    (def o (ssh-out)) (ssh-put-byte o type) (fill o)
+    (def r (ssh-out-run o))
+    (def reply (ssh-out-run ((%ag (lit %answer)) a (first r) (rest r))))
+    (ssh-in (first reply) 0 (rest reply))))
+(def add (fn (_ id comment) (ssh-get-byte (call 17 (fn (_ o) ((%ag (lit %put-identity)) o id comment))))))
+(def listed
+  (fn (_)
+    (def in (call 11 (fn (_ o) ())))
+    (ssh-get-byte in)
+    ((fn (self k acc) (if (= k 0) (List reverse acc) (do (ssh-get-string in) (self (- k 1) (pair (ssh-get-text in) acc))))) (ssh-get-uint32 in) ())))
+(def k1 (ssh-identity-make "ed25519" 256))
+(def k2 (ssh-identity-make "rsa" 2048))
+(def alg
+  (fn (_ flags)
+    (def in (call 13 (fn (_ o) ((fn (_ b) (ssh-put-string o (first b) (List ref 1 b) (List ref 2 b))) (ssh-pubkey-blob (first k2)))
+                               (ssh-put-text o "abc") (ssh-put-uint32 o flags))))
+    (if (= (ssh-get-byte in) 14)
+      ((fn (_ s) (ssh-get-text (ssh-in (ssh-in-buf in) (first s) (rest s)))) (ssh-get-string in))
+      ())))
+(write (list (add k1 "one") (add k2 "two") (add k1 "again") (listed) (alg 2) (alg 4) (alg 6) (alg 0)))
+```
+---
+    (6 6 6 ("again" "two") "rsa-sha2-256" "rsa-sha2-512" "rsa-sha2-256" ())

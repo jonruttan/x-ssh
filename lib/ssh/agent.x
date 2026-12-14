@@ -213,9 +213,9 @@
 ; --- the agent -------------------------------------------------------------------
 ;
 ; (KEYS LOCK DEBUG LIFE): KEYS a list of (IDENTITY . EXPIRY), EXPIRY the
-; second the key lapses or (), the newest last; LOCK the passphrase it is
-; locked under, or (); DEBUG whether -d traces; LIFE the seconds a key
-; added without a lifetime lives, or ().
+; second the key lapses or (), in the order first added; LOCK the
+; passphrase it is locked under, or (); DEBUG whether -d traces; LIFE the
+; seconds a key added without a lifetime lives, or ().
 
 (def %agent
   (fn (_ debug life)
@@ -235,13 +235,14 @@
 (def %find (fn (_ a blob) (List find (fn (_ k) (%same? (ssh-pubkey-blob (first (first k))) blob)) (%ref a 0))))
 (def %without (fn (_ a blob) (List filter (fn (_ k) (not (%same? (ssh-pubkey-blob (first (first k))) blob))) (%ref a 0))))
 
-; The algorithm a sign request's flags ask of a key, or () for one refused.
+; The algorithm a sign request's flags ask of a key, or () for one refused;
+; both flags ask for rsa-sha2-256, as OpenSSH's agent_decode_alg reads them.
 (def %sign-alg
   (fn (_ key flags)
     (match
       ((not (eq? (first key) (lit rsa))) (ssh-pubkey-type (ssh-pubkey-plain key)))
-      ((= (& flags %RSA-SHA2-512) %RSA-SHA2-512) "rsa-sha2-512")
       ((= (& flags %RSA-SHA2-256) %RSA-SHA2-256) "rsa-sha2-256")
+      ((= (& flags %RSA-SHA2-512) %RSA-SHA2-512) "rsa-sha2-512")
       (#t ()))))
 
 ; A constrained add's constraints: the lifetime asked, () for none, or
@@ -283,8 +284,11 @@
           (do (def id (guard (e ()) (ssh-agent-read-identity in buf)))
               (def life (if (null? id) (lit refused) (%constraints in (%ref a 3))))
               (if (eq? life (lit refused)) (%code %FAILURE)
-                (do (%set a 0 (List append (%without a (ssh-pubkey-blob (first id)))
-                                (list (pair id (if (null? life) () (+ (Sys now) life))))))
+                (do (def blob (ssh-pubkey-blob (first id)))
+                    (def new (pair id (if (null? life) () (+ (Sys now) life))))
+                    ; a key held already keeps its place, as OpenSSH's does
+                    (%set a 0 (if (null? (%find a blob)) (List append (%ref a 0) (list new))
+                                (List map (fn (_ k) (if (%same? (ssh-pubkey-blob (first (first k))) blob) new k)) (%ref a 0))))
                     (%code %SUCCESS))))))
       ((= type %REMOVE-IDENTITY)
         (do (def kb (ssh-get-string in))
@@ -666,7 +670,8 @@
   (fn (_ fd path quiet only)
     (def p (guard (e ()) (%public-of path)))
     (if (if (null? p) #t (null? (first p)))
-      (do (%say 2 (Str8 append "Bad key file " path "\n")) #f)
+      (do (%say 1 (Str8 append "Bad key file " path ": No such file or directory
+")) #f)
       (do (def key (first p))
           (def want (match ((null? only) #t) ((eq? only (lit key)) (not (ssh-pubkey-cert? key))) (#t (ssh-pubkey-cert? key))))
           (def ok (if want (%remove-one fd key (rest p) path quiet) #f))

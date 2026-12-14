@@ -6,9 +6,10 @@
 # DROPBEAR_DIR holds a built Dropbear (dropbear, dropbearkey).  Keys are
 # an Ed25519, an ECDSA and a sealed RSA key.
 #
-#   add      the same ssh-add session -- adds, -l, -L, -d, -x, -X, -t, -D,
-#            a missing file, -q -- with each pairing of x-ssh's and
-#            OpenSSH's ssh-add and agent, its words and statuses OpenSSH's
+#   add      the same ssh-add session -- adds, a key added again, -l, -L,
+#            -d, -x, -X, -t, -D, a missing file added and deleted, -q --
+#            with each pairing of x-ssh's and OpenSSH's ssh-add and agent,
+#            its words and statuses OpenSSH's
 #   certs    the same session for certificates beside their keys -- added,
 #            listed, -t, -k, -C, -N, -d, one expired, one of another key,
 #            one that does not read -- its words and statuses OpenSSH's
@@ -89,6 +90,12 @@ session() {
 	p $A -D
 	p $A -l
 	p $A nosuchfile
+	p $A -d nosuchfile
+	p $A k2
+	p $A k1
+	p $A k2
+	p $A -l
+	p $A -D
 	p $A -q k1
 	p $A -L
 }

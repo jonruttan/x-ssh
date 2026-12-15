@@ -130,7 +130,6 @@
   (list (pair "allowusers" "") (pair "denyusers" "") (pair "allowgroups" "") (pair "denygroups" "")
         (pair "match" "") (pair "forcecommand" "none") (pair "chrootdirectory" "none")
         (pair "authenticationmethods" "any") (pair "permitopen" "any") (pair "permitlisten" "any")
-        (pair "authorizedkeyscommand" "none")
         (pair "refuseconnection" "no") (pair "setenv" "none")))
 
 (def %port
@@ -188,26 +187,28 @@
                (self (rest ls) (pair args acc))))))
      (List filter (fn (_ l) (str=? (first l) "subsystem")) lines) ())))
 
-; AuthorizedPrincipalsCommand, the rest of its line, or () for none: each
+; AuthorizedKeysCommand or AuthorizedPrincipalsCommand, NAME as OpenSSH
+; spells it, the rest of its line, or () for none: each
 ; line an absolute path or none, and one in force wanting
-; AuthorizedPrincipalsCommandUser, as OpenSSH's sshd has them.
-(def %principals-command
-  (fn (_ lines)
-    (def ls (List filter (fn (_ l) (str=? (first l) "authorizedprincipalscommand")) lines))
+; its ...User line, as OpenSSH's sshd has them.
+(def %command-setting
+  (fn (_ lines name)
+    (def kw (Str8 downcase name))
+    (def ls (List filter (fn (_ l) (str=? (first l) kw)) lines))
     (List for-each
       (fn (_ l)
         (def a (ssh-config-arg l))
         (unless (if (%prefix? "/" a) #t (str=? (Str8 downcase a) "none"))
-          (ssh-config-bad l "AuthorizedPrincipalsCommand must be an absolute path")))
+          (ssh-config-bad l (Str8 append name " must be an absolute path"))))
       ls)
     (List for-each
-      (fn (_ l) (when (= (Str8 length (ssh-config-arg l)) 0) (ssh-config-bad l "missing AuthorizedPrincipalsCommandUser argument.")))
-      (List filter (fn (_ l) (str=? (first l) "authorizedprincipalscommanduser")) lines))
+      (fn (_ l) (when (= (Str8 length (ssh-config-arg l)) 0) (ssh-config-bad l (Str8 append "missing " name "User argument."))))
+      (List filter (fn (_ l) (str=? (first l) (Str8 append kw "user"))) lines))
     (def c (if (null? ls) () (ssh-config-arg (first ls))))
     (match
       ((if (null? c) #t (str=? (Str8 downcase c) "none")) ())
-      ((null? (ssh-config-line lines "authorizedprincipalscommanduser"))
-        (Err raise 'value "AuthorizedPrincipalsCommand set without AuthorizedPrincipalsCommandUser" ()))
+      ((null? (ssh-config-line lines (Str8 append kw "user")))
+        (Err raise 'value (Str8 append name " set without " name "User") ()))
       (#t c))))
 
 (def %or-none (fn (_ v) (if (null? v) "none" v)))
@@ -253,7 +254,9 @@
                                           "ssh-ed25519" "ecdsa-sha2-nistp256" "ecdsa-sha2-nistp384" "ecdsa-sha2-nistp521" "rsa-sha2-512" "rsa-sha2-256")))
           (pair (lit user-cas) ((fn (_ p) (if (str=? (Str8 downcase p) "none") () p)) (ssh-config-one lines "trustedusercakeys" "none")))
           (pair (lit principals-file) ((fn (_ p) (if (str=? (Str8 downcase p) "none") () p)) (ssh-config-one lines "authorizedprincipalsfile" "none")))
-          (pair (lit principals-command) (%principals-command lines))
+          (pair (lit keys-command) (%command-setting lines "AuthorizedKeysCommand"))
+          (pair (lit keys-user) ((fn (_ l) (if (null? l) () (ssh-config-arg l))) (ssh-config-line lines "authorizedkeyscommanduser")))
+          (pair (lit principals-command) (%command-setting lines "AuthorizedPrincipalsCommand"))
           (pair (lit principals-user) ((fn (_ l) (if (null? l) () (ssh-config-arg l))) (ssh-config-line lines "authorizedprincipalscommanduser")))
           (pair (lit revoked) ((fn (_ ps) (if (if (null? ps) #t (if (null? (rest ps)) (str=? (Str8 downcase (first ps)) "none") #f)) () ps))
                                (ssh-config-first lines "revokedkeys")))
@@ -286,6 +289,8 @@
           (List map (fn (_ k) (Str8 append "hostcertificate " k)) (%get s (lit hostcerts)))
           (list (Str8 append "pidfile " (if (null? (%get s (lit pidfile))) "none" (%get s (lit pidfile))))
                 (Str8 append "authorizedkeysfile " (if (null? (%get s (lit authorized))) "none" (Str8 join " " (%get s (lit authorized)))))
+                (Str8 append "authorizedkeyscommand " (%or-none (%get s (lit keys-command))))
+                (Str8 append "authorizedkeyscommanduser " (%or-none (%get s (lit keys-user))))
                 (Str8 append "passwordauthentication " (yn (%get s (lit password))))
                 (Str8 append "pubkeyauthentication " (yn (%get s (lit pubkey))))
                 (Str8 append "pubkeyacceptedalgorithms " (Str8 join "," (%get s (lit pubkey-algs))))
@@ -334,8 +339,10 @@
 ; within them a quote, as OpenSSH reads them; a line whose quotes do not
 ; close is logged and passed over.
 (def %key-types (list "ssh-ed25519" "ssh-rsa" "ecdsa-sha2-nistp256" "ecdsa-sha2-nistp384" "ecdsa-sha2-nistp521"))
-(def %key-lines
-  (fn (_ paths)
+; %key-lines-of reads sources, each (NAME . TEXT), a file's or a command's
+; output; %key-lines the files that read.
+(def %key-lines-of
+  (fn (_ sources)
     (def space? (fn (_ c) (if (= c #\space) #t (= c #\tab))))
     (def line-of
       (fn (_ path no line)
@@ -366,12 +373,11 @@
                   ((not (List any? (fn (_ t) (str=? t (first after))) %key-types)) ())
                   (#t (list (list path no (Str8 sub 0 (first end) text) (first after) (List ref 1 after))))))))))
     (List flat-map
-      (fn (_ path)
-        (def text (guard (e ()) (File read-all path)))
-        (if (null? text) ()
-          ((fn (self ls no acc) (if (null? ls) (List reverse acc) (self (rest ls) (+ no 1) (List append (List reverse (line-of path no (first ls))) acc))))
-           (Str8 split "\n" text) 1 ())))
-      paths)))
+      (fn (_ src)
+        ((fn (self ls no acc) (if (null? ls) (List reverse acc) (self (rest ls) (+ no 1) (List append (List reverse (line-of (first src) no (first ls))) acc))))
+         (Str8 split "\n" (rest src)) 1 ()))
+      sources)))
+(def %key-lines (fn (_ paths) (%key-lines-of (List flat-map (fn (_ p) ((fn (_ t) (if (null? t) () (list (pair p t)))) (guard (e ()) (File read-all p)))) paths))))
 
 ; --- user certificates ------------------------------------------------------
 ;
@@ -626,10 +632,10 @@
 
 ; argv run as the user pw, (NAME UID GID HOME), as OpenSSH's subprocess
 ; runs a command whose output it reads: its standard input /dev/null,
-; its standard error the server's, no other descriptor open, the
-; environment PATH, USER, LOGNAME, HOME and LANG; run as root, it takes
-; the user's groups, group and uid, and run as another user it can be
-; only that one.  (OUTPUT . STATUS).
+; its standard error the server's, no other
+; descriptor open, the environment PATH, USER, LOGNAME, HOME and LANG;
+; run as root, it takes the user's groups, group and uid, and run as
+; another user it can be only that one.  (OUTPUT . STATUS).
 (def %run-as
   (fn (_ pw argv)
     (def p (Sys pipe))
@@ -666,40 +672,36 @@
     (Sys close (first p))
     (pair text (Sys wait pid))))
 
-; The line AuthorizedPrincipalsCommand's output has for the certificate,
-; as %principals-line gives it, LOC (command):N.  The command is split as
-; argv_split splits it and its arguments' %-tokens expanded: %C the
-; connection, %D the routing domain, none here, %U, %u and %h the user's
-; uid, name and home, %t and %T the key's and its CA's types, %f and %F
-; their fingerprints, %k and %K their base64, %i the key id and %s the
-; serial; with no arguments the user's name is its one.  It runs as
-; AuthorizedPrincipalsCommandUser, %u the user, from a path %unsafe-path
-; passes, and lets the line stand only on an exit status of 0.  () when
-; no line names one or the command does not run, logged in OpenSSH's
-; words.
-(def %principals-from-command
-  (fn (_ s key user conn principals)
-    (def tag "AuthorizedPrincipalsCommand")
-    (def line (%get s (lit principals-command)))
-    (def runas-name (%expand-tokens (%get s (lit principals-user)) (list (pair "u" user))))
+; The reason OpenSSH logs for a ...CommandUser getpwnam does not find: the
+; errno left by whatever ran last, which differs between the two commands.
+(def %no-user-reason
+  (fn (_ tag)
+    (match
+      ((not os-darwin?) "Success")
+      ((str=? tag "AuthorizedKeysCommand") "Invalid argument")
+      (#t "Operation not permitted"))))
+
+; A command the settings name run for user and its output put to use: tag
+; AuthorizedKeysCommand or AuthorizedPrincipalsCommand, line the setting,
+; runas-setting its ...User and tokens the %-tokens its arguments take.
+; Its standard error is the server's.  The command is split as
+; argv_split splits it and its arguments expanded; with no arguments the
+; user's name is its one.  It runs as the user named, %u the user, from
+; a path %unsafe-path passes; what (use OUTPUT) answers stands only on an
+; exit status of 0.  () when the command does not run, logged in
+; OpenSSH's words.
+(def %from-command
+  (fn (_ tag line runas-setting user tokens use)
+    (def runas-name (%expand-tokens runas-setting (list (pair "u" user))))
     (def runas (%passwd runas-name))
     (def av (%argv-split line))
-    (def c (ssh-pubkey-cert key))
-    (def ca (List ref 8 c))
-    (def pw (%passwd user))
     (match
       ((null? runas)
-        (do (%log-at "error" (Str8 append tag "User \"" runas-name "\" not found: " (if os-darwin? "Operation not permitted" "Success"))) ()))
+        (do (%log-at "error" (Str8 append tag "User \"" runas-name "\" not found: " (%no-user-reason tag))) ()))
       ((null? av) (do (%log-at "error" (Str8 append tag " \"" line "\" contains invalid quotes")) ()))
       (#t
-        (do (def tokens
-              (list (pair "C" conn) (pair "D" "") (pair "U" (if (null? pw) "" (%num (List ref 1 pw)))) (pair "u" user) (pair "h" (%home user))
-                    (pair "t" (ssh-pubkey-type key)) (pair "T" (ssh-pubkey-type ca))
-                    (pair "f" (ssh-blob-fingerprint (ssh-pubkey-blob (ssh-pubkey-plain key)))) (pair "F" (ssh-blob-fingerprint (ssh-pubkey-blob ca)))
-                    (pair "k" (ssh-pubkey-base64 key)) (pair "K" (ssh-pubkey-base64 ca))
-                    (pair "i" (List ref 2 c)) (pair "s" (%num (first c)))))
-            (def argv (pair (first av) (if (null? (rest av)) (list user) (List map (fn (_ a) (%expand-tokens a tokens)) (rest av)))))
-            (def command (%argv-assemble argv))
+        (do (def argv (pair (first av) (if (null? (rest av)) (list user) (List map (fn (_ a) (%expand-tokens a tokens)) (rest av)))))
+            (def command (if (null? (rest av)) (Str8 append (first av) " " user) (%argv-assemble argv)))
             (def st (guard (e (ssh-sys-after-op (e msg))) (File stat (first av))))
             (def unsafe (if (str? st) () (%unsafe-path (first av) st)))
             (match
@@ -707,9 +709,33 @@
               ((not (null? unsafe)) (do (%log-at "error" (Str8 append "Unsafe " tag " \"" (first av) "\": " unsafe)) ()))
               (#t
                 (do (def out (%run-as runas argv))
-                    (def hit (%principals-line (first out) "(command)" principals))
+                    (def hit (use (first out)))
                     (if (= (rest out) 0) hit
                       (do (%log (Str8 append tag " " command " failed, status " (%num (rest out)))) ()))))))))))
+
+; The %-tokens both commands take: %C the connection, %D the routing
+; domain, none here, %U, %u and %h the user's uid, name and home, %t the
+; key's type, %f its fingerprint and %k its base64.
+(def %command-tokens
+  (fn (_ key user conn)
+    (def pw (%passwd user))
+    (list (pair "C" conn) (pair "D" "") (pair "U" (if (null? pw) "" (%num (List ref 1 pw)))) (pair "u" user) (pair "h" (%home user))
+          (pair "t" (ssh-pubkey-type key)) (pair "f" (ssh-blob-fingerprint (ssh-pubkey-blob (ssh-pubkey-plain key))))
+          (pair "k" (ssh-pubkey-base64 key)))))
+
+; The line AuthorizedPrincipalsCommand's output has for the certificate,
+; as %principals-line gives it, LOC (command):N.  Its arguments take
+; %command-tokens' and %T, %F and %K, the CA's type, fingerprint and
+; base64, %i the key id and %s the serial.
+(def %principals-from-command
+  (fn (_ s key user conn principals)
+    (def c (ssh-pubkey-cert key))
+    (def ca (List ref 8 c))
+    (%from-command "AuthorizedPrincipalsCommand" (%get s (lit principals-command)) (%get s (lit principals-user)) user
+      (List append (%command-tokens key user conn)
+        (list (pair "T" (ssh-pubkey-type ca)) (pair "F" (ssh-blob-fingerprint (ssh-pubkey-blob ca))) (pair "K" (ssh-pubkey-base64 ca))
+              (pair "i" (List ref 2 c)) (pair "s" (%num (first c)))))
+      (fn (_ out) (%principals-line out "(command)" principals)))))
 
 ; Whether a principals line's options refuse the user from ip, as
 ; OpenSSH's sshd holds them: an expiry-time past, principals= or
@@ -926,12 +952,12 @@
            ((is "no") #f)
            (#t (is "yes")))))
 
-; What the user's authorized_keys grant a key from ip, the first line
-; that lets it in: a plain key by a line naming it, a certificate by a
-; cert-authority line naming its CA, as OpenSSH's sshd checks each, its
-; refusals logged in its words.  () when no line lets it in.
+; What key lines, as %key-lines-of gives them, grant a key from ip, the
+; first that lets it in: a plain key by a line naming it, a certificate
+; by a cert-authority line naming its CA, as OpenSSH's sshd checks each,
+; its refusals logged in its words.  () when no line lets it in.
 (def %key-grant
-  (fn (_ s key user ip)
+  (fn (_ s key user ip lines)
     (def cert? (ssh-pubkey-cert? key))
     (def c (if cert? (ssh-pubkey-cert key) ()))
     (def want (if cert? (List ref 8 c) key))
@@ -990,7 +1016,21 @@
                               (if (List ref 4 o) (List ref 2 co) #f) (if (List ref 5 o) (List ref 3 co) #f) (if (List ref 6 o) (List ref 4 co) #f)
                               (List ref 7 o) (List ref 8 o))))))))))
     ((fn (self ls) (if (null? ls) () ((fn (_ g) (if (null? g) (self (rest ls)) g)) (line-grant (first ls)))))
-     (%key-lines (%key-files (%get s (lit authorized)) user (%home user))))))
+     lines)))
+
+; What the user's authorized_keys files grant a key.
+(def %files-grant
+  (fn (_ s key user ip) (%key-grant s key user ip (%key-lines (%key-files (%get s (lit authorized)) user (%home user))))))
+
+; What AuthorizedKeysCommand's output grants a key, read as an
+; authorized_keys file named by the setting; () with none set.  Its
+; arguments take %command-tokens'.
+(def %command-grant
+  (fn (_ s key user ip conn)
+    (def line (%get s (lit keys-command)))
+    (if (null? line) ()
+      (%from-command "AuthorizedKeysCommand" line (%get s (lit keys-user)) user (%command-tokens key user conn)
+        (fn (_ out) (%key-grant s key user ip (%key-lines-of (list (pair line out)))))))))
 
 ; --- authentication (RFC 4252): publickey, Ed25519, RSA or ECDSA, and password
 
@@ -1133,8 +1173,8 @@
                            (List any? (fn (_ a) (str=? a alg)) (%get s (lit pubkey-algs)))
                            #f)
                          #f)
-                     ; not revoked; then a certificate by TrustedUserCAKeys, then by a cert-authority line
-                     (if (%revoked? s key) () ((fn (_ ip) ((fn (_ g) (if (null? g) (%key-grant s key user ip) g)) (if cert? (%cert-grant s key user ip conn) ())))
+                     ; not revoked; then a certificate by TrustedUserCAKeys, then the files' lines, then the command's
+                     (if (%revoked? s key) () ((fn (_ ip) ((fn (_ g) (if (null? g) ((fn (_ g) (if (null? g) (%command-grant s key user ip conn) g)) (%files-grant s key user ip)) g)) (if cert? (%cert-grant s key user ip conn) ())))
                       (first (Str8 split " " from))))
                      ())
                    ()))

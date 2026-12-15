@@ -156,7 +156,12 @@ nistp521), for host keys and user keys, at either end.
   permitlisten (a forward refused logged in OpenSSH's words), and
   cert-authority with principals, a certificate its CA signed letting
   its user in; environment read and passed over; a line with tunnel
-  lets no one in), TrustedUserCAKeys (a user certificate its CA signed
+  lets no one in), AuthorizedKeysCommand (when no file's line lets a
+  key in: split and its %C, %D, %U, %u, %h, %t, %f and %k expanded as
+  OpenSSH's sshd does, run as AuthorizedKeysCommandUser from a path
+  root owns that no one else may write, its standard error the log's,
+  its output read as an authorized_keys file and taken on an exit
+  status of 0), TrustedUserCAKeys (a user certificate its CA signed
   lets its user in when a principal is the user's name, as OpenSSH's sshd checks it, its force-command, source-address and
   permit-pty, -port-forwarding and -agent-forwarding extensions held to,
   each refusal logged in OpenSSH's words),
@@ -307,7 +312,7 @@ container or x-os; where a connection has to be relied on, use OpenSSH.
   A certificate's CA signature is checked as it is read.
 - **Random bytes** are read from `/dev/urandom`.
 - **Not served:**
-  AuthorizedKeysCommand, security-key (`sk-`) key types,
+  security-key (`sk-`) key types,
   hostbased and GSSAPI authentication, keyboard-interactive at the
   server (OpenSSH's serves it only through PAM or BSD auth),
   IPv6, and a proxy client's agent forwarding, which

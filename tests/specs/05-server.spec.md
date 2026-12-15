@@ -28,6 +28,8 @@ hostkey /etc/ssh/ssh_host_ecdsa_key
 hostkey /etc/ssh/ssh_host_ed25519_key
 pidfile /var/run/sshd.pid
 authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2
+authorizedkeyscommand none
+authorizedkeyscommanduser none
 passwordauthentication yes
 pubkeyauthentication yes
 pubkeyacceptedalgorithms ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
@@ -200,6 +202,27 @@ before the last one; a line whose options do not read is passed over.
 ```
 ---
     (("/etc/ssh/principals/%u" "/bin/echo \"a b\" %u" "nobody") (() () ()) "command-line: line 1: AuthorizedPrincipalsCommand must be an absolute path" "AuthorizedPrincipalsCommand set without AuthorizedPrincipalsCommandUser")
+
+### AuthorizedKeysCommand wants the same; its output's lines are read as a file's
+
+```ssh
+(import ssh/server ssh-server-settings)
+(import ssh/config ssh-config-options)
+(def %kc
+  (fn (_ ls)
+    (guard (e (e msg))
+      ((fn (_ st) (List map (fn (_ k) (rest (List find (fn (_ p) (eq? (first p) k)) st))) (list (lit keys-command) (lit keys-user))))
+       (ssh-server-settings (ssh-config-options ls))))))
+(def %klo (eval (lit %key-lines-of) (module ssh/server)))
+(write (list (%kc (list "AuthorizedKeysCommand /bin/keys \"a b\" %u %k" "AuthorizedKeysCommandUser %u"))
+             (%kc (list "AuthorizedKeysCommand none"))
+             (%kc (list "AuthorizedKeysCommand keys"))
+             (%kc (list "AuthorizedKeysCommand /bin/keys"))
+             (%kc (list "AuthorizedKeysCommand /bin/keys" "AuthorizedKeysCommandUser"))
+             (%klo (list (pair "/bin/keys %u" "# c\n\nssh-ed25519 AAAA one\nno-pty ssh-rsa BBBB\nnope\n")))))
+```
+---
+    (("/bin/keys \"a b\" %u %k" "%u") (() ()) "command-line: line 1: AuthorizedKeysCommand must be an absolute path" "AuthorizedKeysCommand set without AuthorizedKeysCommandUser" "command-line: line 1: missing AuthorizedKeysCommandUser argument." (("/bin/keys %u" 3 () "ssh-ed25519" "AAAA") ("/bin/keys %u" 4 "no-pty" "ssh-rsa" "BBBB")))
 
 ### a command root owns, in directories only root may write, is safe to run
 

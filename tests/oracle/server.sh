@@ -69,6 +69,12 @@
 #             AuthorizedPrincipalsCommand, its tokens, environment, output
 #             and exit status, a command root does not own and one missing;
 #             and an AuthorizedPrincipalsCommandUser who is no one
+#   keys command  an AuthorizedKeysCommand's output read as authorized_keys:
+#             the key printed or not, among other lines, with options,
+#             a cert-authority line, its tokens and environment, its
+#             standard error in the log, an exit status of 1, a command
+#             root does not own, one missing, one with no arguments and
+#             an AuthorizedKeysCommandUser who is no one
 #   test      -t passes a sound configuration and refuses AllowUsers
 #   sealed    a host key under a passphrase refused as OpenSSH's sshd refuses
 #             it (sshd -t, beside the system's /usr/sbin/sshd)
@@ -98,10 +104,13 @@ oakpid=
 xrkpid=
 orkpid=
 apfxpid=
+kcxpid=
+kfxpid=
+knxpid=
 apcxpid=
 apnxpid=
 apopids=
-trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill_tree $xakpid; kill_tree $xrkpid; kill_tree $apfxpid; kill_tree $apcxpid; kill_tree $apnxpid; kill $bgpid ${ocertpid:-} ${oakpid:-} ${orkpid:-} ${apopids:-} 2>/dev/null; chmod -R u+rwx "$fx" 2>/dev/null; rm -rf "$fx"' EXIT
+trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill_tree $xakpid; kill_tree $xrkpid; kill_tree $apfxpid; kill_tree $apcxpid; kill_tree $apnxpid; kill_tree $kcxpid; kill_tree $kfxpid; kill_tree $knxpid; kill $bgpid ${ocertpid:-} ${oakpid:-} ${orkpid:-} ${apopids:-} ${kopids:-} 2>/dev/null; chmod -R u+rwx "$fx" 2>/dev/null; rm -rf "$fx"' EXIT
 "$db/dropbearkey" -t ed25519 -f "$fx/hostkey" > /dev/null 2>&1
 "$db/dropbearkey" -t ed25519 -f "$fx/dbkey" > /dev/null 2>&1
 ssh-keygen -q -t ed25519 -N '' -C x-ssh-server -f "$fx/osshkey"
@@ -934,6 +943,86 @@ apcase "$apnx" "$apno" "AuthorizedPrincipalsCommandUser no one" "127.0.0.1 echo 
 for p in $apfxpid $apcxpid $apnxpid; do kill_tree "$p"; done
 # shellcheck disable=SC2086
 kill $apopids 2>/dev/null
+
+# keys command: AuthorizedKeysCommand through x-ssh servers and OpenSSH's
+# sshd, no authorized_keys file: what the client got, the log's lines and
+# what the command was given, compared; its standard error is the
+# server's, so a line it writes there is in both logs
+ssh-keygen -q -t ed25519 -N '' -C kc -f "$fx/ap/kc"
+ssh-keygen -q -t ed25519 -N '' -C other -f "$fx/ap/ko"
+kcpub=$(cut -d' ' -f1-2 "$fx/ap/kc.pub"); kopub=$(cut -d' ' -f1-2 "$fx/ap/ko.pub"); ucapub=$(cut -d' ' -f1-2 "$fx/uca.pub")
+printf '#!/bin/sh\n{ printf "%%s\\n" "$*"; env | cut -d= -f1 | sort | tr "\\n" " "; echo; } >> %s/ap/args\necho "AuthorizedKeysCommand wrote this to standard error" >&2\ncat %s/ap/out\nexit "$(cat %s/ap/status)"\n' \
+	"$fx" "$fx" "$fx" > "$fx/ap/kcmd"
+chmod +x "$fx/ap/kcmd"
+kcmd="$fx/ap/run $fx/ap/kcmd %u %t %f %U %h %k %%"
+kcx=$((port + 53)); kco=$((port + 54))
+kfx=$((port + 55)); kfo=$((port + 56))
+knx=$((port + 57)); kno=$((port + 58))
+apserve "$kcx" -o AuthorizedKeysCommand="$kcmd" -o AuthorizedKeysCommandUser=%u; kcxpid=$!
+apserve "$kfx" -o AuthorizedKeysCommand=/usr/bin/false -o AuthorizedKeysCommandUser="$user"; kfxpid=$!
+apserve "$knx" -o AuthorizedKeysCommand="$kcmd" -o AuthorizedKeysCommandUser=x-ssh-no-such-user; knxpid=$!
+for p in "$kco" "$kfo" "$kno"; do
+	printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s/certhost\nTrustedUserCAKeys %s/uca.pub\nAuthorizedKeysFile none\nPidFile none\nUsePAM no\nStrictModes no\nPerSourcePenalties no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel VERBOSE\n' \
+		"$p" "$fx" "$fx" > "$fx/o$p.conf"
+done
+printf 'AuthorizedKeysCommand %s\nAuthorizedKeysCommandUser %%u\n' "$kcmd" >> "$fx/o$kco.conf"
+printf 'AuthorizedKeysCommand /usr/bin/false\nAuthorizedKeysCommandUser %s\n' "$user" >> "$fx/o$kfo.conf"
+printf 'AuthorizedKeysCommand %s\nAuthorizedKeysCommandUser x-ssh-no-such-user\n' "$kcmd" >> "$fx/o$kno.conf"
+kopids=
+for p in "$kco" "$kfo" "$kno"; do
+	/usr/sbin/sshd -D -e -f "$fx/o$p.conf" > "$fx/o$p.log" 2>&1 &
+	kopids="$kopids $!"
+done
+for p in "$kcx" "$kfx" "$knx"; do started "$fx/x$p.log" "$p"; done
+for p in "$kco" "$kfo" "$kno"; do started "$fx/o$p.log" "$p"; done
+kclines() {
+	tail -n "+$2" "$1" | tr -d '\r' \
+		| grep -E 'Refusing certificate|Accepted certificate|Accepted key|Accepted publickey|Authentication tried|AuthorizedKeysCommand|Refused by|key option' \
+		| cut -c1-1021 \
+		| sed -e 's/ port [0-9]*//' -e "s|$fxr|FX|g" -e "s|$fx|FX|g"
+}
+kccase() {
+	xl=$(($(wc -l < "$fx/x$1.log") + 1)); ol=$(($(wc -l < "$fx/o$2.log") + 1))
+	: > "$fx/ap/args"
+	xo=$(akrun "$1" "$4" "$fx/ap/$5"); xa=$(cat "$fx/ap/args")
+	: > "$fx/ap/args"
+	oo=$(akrun "$2" "$4" "$fx/ap/$5"); oa=$(cat "$fx/ap/args")
+	sleep 1
+	xg=$(kclines "$fx/x$1.log" "$xl"); og=$(kclines "$fx/o$2.log" "$ol")
+	if [ "$xo" = "$oo" ] && [ "$xg" = "$og" ] && [ "$xa" = "$oa" ]; then
+		echo "ok: keys command -- $3: $(printf '%s' "$xo" | tr '\n' ' ') ($(printf '%s\n' "$xg" | grep -c .) log lines alike$([ -n "$xa" ] && echo ", the command given the same"))"
+	else
+		printf 'x-ssh:\n%s\n%s\n%s\nOpenSSH:\n%s\n%s\n%s\n' "$xo" "$xg" "$xa" "$oo" "$og" "$oa" > "$fx/client.err"
+		fail "keys command: $3"
+	fi
+}
+# NAME|its output, ^ between lines|its exit status|where the link points|the key|the client's arguments
+kccases="the key printed|$kcpub|0|/bin/sh|kc|echo in
+another key printed|$kopub|0|/bin/sh|kc|echo in
+nothing printed||0|/bin/sh|kc|echo in
+a comment and another key, then the key|# keys^$kopub^$kcpub|0|/bin/sh|kc|echo in
+command= forced|command=\"echo line\" $kcpub|0|/bin/sh|kc|echo asked
+from= refusing the client|from=\"10.0.0.0/8\" $kcpub|0|/bin/sh|kc|echo in
+options that do not read|nope $kcpub|0|/bin/sh|kc|echo in
+no-pty|no-pty $kcpub|0|/bin/sh|kc|-tt tty
+a cert-authority line taking a certificate|cert-authority,principals=\"ops\" $ucapub|0|/bin/sh|p1|echo in
+an exit status of 1|$kcpub|1|/bin/sh|kc|echo in
+a command root does not own|$kcpub|0|$fx/ap/kcmd|kc|echo in
+a command missing|$kcpub|0|$fx/ap/none|kc|echo in"
+while IFS='|' read -r name out st to key args; do
+	printf '%s\n' "$out" | tr '^' '\n' > "$fx/ap/out"
+	echo "$st" > "$fx/ap/status"
+	ln -sfn "$to" "$fx/ap/run"
+	kccase "$kcx" "$kco" "$name" "$(case_args "$args")" "$key"
+done <<CASES
+$kccases
+CASES
+printf '%s\n' "$kcpub" > "$fx/ap/out"; echo 0 > "$fx/ap/status"; ln -sfn /bin/sh "$fx/ap/run"
+kccase "$kfx" "$kfo" "no arguments: the user's name its one" "127.0.0.1 echo in" kc
+kccase "$knx" "$kno" "AuthorizedKeysCommandUser no one" "127.0.0.1 echo in" kc
+for p in $kcxpid $kfxpid $knxpid; do kill_tree "$p"; done
+# shellcheck disable=SC2086
+kill $kopids 2>/dev/null
 
 # ssh-keygen -s: x-ssh's and OpenSSH's sign the same keys with the same
 # arguments, under one time zone: what each says, its status, and what

@@ -33,7 +33,8 @@
 
 ; The keywords whose argument is a command: the rest of the line, quotes
 ; and all, as OpenSSH takes it.
-(def %command-keywords (list "proxycommand" "remotecommand" "localcommand" "knownhostscommand" "authorizedprincipalscommand" "authorizedkeyscommand"))
+(def %command-keywords (list "proxycommand" "remotecommand" "localcommand" "knownhostscommand" "authorizedprincipalscommand" "authorizedkeyscommand"
+  "forcecommand"))
 
 ; A line's words: the keyword, to a space or an `=`, then the arguments,
 ; a quoted one whole, or a command keyword's one argument, the rest of

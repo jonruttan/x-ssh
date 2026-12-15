@@ -33,6 +33,7 @@ authorizedkeyscommanduser none
 passwordauthentication yes
 pubkeyauthentication yes
 pubkeyacceptedalgorithms ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+forcecommand none
 trustedusercakeys none
 authorizedprincipalsfile none
 authorizedprincipalscommand none
@@ -223,6 +224,51 @@ before the last one; a line whose options do not read is passed over.
 ```
 ---
     (("/bin/keys \"a b\" %u %k" "%u") (() ()) "command-line: line 1: AuthorizedKeysCommand must be an absolute path" "AuthorizedKeysCommand set without AuthorizedKeysCommandUser" "command-line: line 1: missing AuthorizedKeysCommandUser argument." (("/bin/keys %u" 3 () "ssh-ed25519" "AAAA") ("/bin/keys %u" 4 "no-pty" "ssh-rsa" "BBBB")))
+
+### AllowUsers, DenyUsers, AllowGroups and DenyGroups gather every line's patterns; ForceCommand the first line's, none none
+
+```ssh
+(import ssh/server ssh-server-settings)
+(import ssh/config ssh-config-options)
+(def %ac
+  (fn (_ ls)
+    (guard (e (e msg))
+      ((fn (_ st) (List map (fn (_ k) (rest (List find (fn (_ p) (eq? (first p) k)) st)))
+                    (list (lit allow-users) (lit deny-users) (lit allow-groups) (lit deny-groups) (lit force-command))))
+       (ssh-server-settings (ssh-config-options ls))))))
+(write (list (%ac (list "AllowUsers a b@10.0.0.0/8" "AllowUsers c" "DenyUsers d" "AllowGroups g,!h" "DenyGroups k"
+                        "ForceCommand echo  \"x y\"" "ForceCommand echo second"))
+             (%ac (list "ForceCommand none"))
+             (%ac (list "AllowUsers a@10.0.0.1/8"))
+             (%ac (list "AllowUsers \"\""))
+             (%ac (list "DenyGroups \"\""))
+             (%ac (list "AllowGroups"))))
+```
+---
+    ((("a" "b@10.0.0.0/8" "c") ("d") ("g,!h") ("k") "echo  \"x y\"") (() () () () ()) "command-line: line 1: invalid AllowUsers pattern: \"a@10.0.0.1/8\"" "command-line: line 1: invalid AllowUsers pattern: \"\"" "command-line: line 1: empty DenyGroups pattern" "command-line: line 1: no AllowGroups specified")
+
+### who is kept out, in OpenSSH's words: DenyUsers, then AllowUsers, then DenyGroups, then AllowGroups
+
+```ssh
+(def %refusal (eval (lit %refusal) (module ssh/server)))
+(def %up (eval (lit %user-pattern?) (module ssh/server)))
+(def me (Sys getpwuid (Sys getuid)))
+(def user (rest (List find (fn (_ p) (eq? (first p) (lit name))) me)))
+(def gid (rest (List find (fn (_ p) (eq? (first p) (lit gid))) me)))
+(def s (fn (_ au du ag dg) (list (pair (lit allow-users) au) (pair (lit deny-users) du) (pair (lit allow-groups) ag) (pair (lit deny-groups) dg))))
+(def r (fn (_ st) ((fn (_ w) (if (null? w) () (Str8 sub (+ (Str8 length user) 6) (- (Str8 length w) (Str8 length user) 6) w))) (%refusal st user gid "127.0.0.1"))))
+(write (list (r (s () () () ()))
+             (r (s (list user) () () ()))
+             (r (s (list "x-ssh-nobody") () () ()))
+             (r (s (list user) (list user) () ()))
+             (r (s (list (Str8 append user "@10.0.0.0/8")) () () ()))
+             (r (s () () (list "x-ssh-no-such-group") ()))
+             (r (s () () (list "*") ()))
+             (r (s () () () (list "*")))
+             (List map (fn (_ p) (%up p "jon" "127.0.0.1")) (list "jon" "j*" "Jon" "jon@127.0.0.1" "jon@10.0.0.0/8" "jon@!127.0.0.1,*" "jon@127.0.0.*"))))
+```
+---
+    (() () "from 127.0.0.1 not allowed because not listed in AllowUsers" "from 127.0.0.1 not allowed because listed in DenyUsers" "from 127.0.0.1 not allowed because not listed in AllowUsers" "from 127.0.0.1 not allowed because none of user's groups are listed in AllowGroups" () "from 127.0.0.1 not allowed because a group is listed in DenyGroups" (#t #t #f #t #f #f #t))
 
 ### a command root owns, in directories only root may write, is safe to run
 

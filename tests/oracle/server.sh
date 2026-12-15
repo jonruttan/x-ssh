@@ -75,7 +75,11 @@
 #             standard error in the log, an exit status of 1, a command
 #             root does not own, one missing, one with no arguments and
 #             an AuthorizedKeysCommandUser who is no one
-#   test      -t passes a sound configuration and refuses AllowUsers
+#   access    AllowUsers, DenyUsers, AllowGroups and DenyGroups, names,
+#             patterns, addresses, groups and lists, over x-ssh servers and
+#             OpenSSH's sshd; ForceCommand, SSH_ORIGINAL_COMMAND, over a
+#             key's command=, none, and internal-sftp
+#   test      -t passes a sound configuration and refuses ChrootDirectory
 #   sealed    a host key under a passphrase refused as OpenSSH's sshd refuses
 #             it (sshd -t, beside the system's /usr/sbin/sshd)
 #   background  ssh-keygen -A makes the host keys; a server started without
@@ -110,7 +114,7 @@ knxpid=
 apcxpid=
 apnxpid=
 apopids=
-trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill_tree $xakpid; kill_tree $xrkpid; kill_tree $apfxpid; kill_tree $apcxpid; kill_tree $apnxpid; kill_tree $kcxpid; kill_tree $kfxpid; kill_tree $knxpid; kill $bgpid ${ocertpid:-} ${oakpid:-} ${orkpid:-} ${apopids:-} ${kopids:-} 2>/dev/null; chmod -R u+rwx "$fx" 2>/dev/null; rm -rf "$fx"' EXIT
+trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill_tree $xakpid; kill_tree $xrkpid; kill_tree $apfxpid; kill_tree $apcxpid; kill_tree $apnxpid; kill_tree $kcxpid; kill_tree $kfxpid; kill_tree $knxpid; kill_tree ${acxpid:-}; kill $bgpid ${ocertpid:-} ${oakpid:-} ${orkpid:-} ${apopids:-} ${kopids:-} ${acopid:-} 2>/dev/null; chmod -R u+rwx "$fx" 2>/dev/null; rm -rf "$fx"' EXIT
 "$db/dropbearkey" -t ed25519 -f "$fx/hostkey" > /dev/null 2>&1
 "$db/dropbearkey" -t ed25519 -f "$fx/dbkey" > /dev/null 2>&1
 ssh-keygen -q -t ed25519 -N '' -C x-ssh-server -f "$fx/osshkey"
@@ -1024,6 +1028,67 @@ for p in $kcxpid $kfxpid $knxpid; do kill_tree "$p"; done
 # shellcheck disable=SC2086
 kill $kopids 2>/dev/null
 
+# access: AllowUsers, DenyUsers, AllowGroups, DenyGroups and ForceCommand,
+# a pair of servers for each case, an x-ssh one and OpenSSH's sshd, each
+# given the case's lines and an authorized_keys file: what the client got
+# and the log's lines compared
+grp=$(id -gn)
+kcline=$(cat "$fx/ap/kc.pub")
+aclines() {
+	tail -n "+$2" "$1" | tr -d '\r' \
+		| grep -E 'not allowed|Invalid user|Accepted publickey|subsystem request for' \
+		| sed -e 's/ port [0-9]*//' -e "s|$fxr|FX|g" -e "s|$fx|FX|g"
+}
+# NAME|the case's lines, ^ between them|the authorized_keys line, - the key alone|the client's arguments
+accases="AllowUsers naming the user|AllowUsers $user|-|echo in
+AllowUsers naming others|AllowUsers nobody x$user|-|echo in
+AllowUsers a pattern|AllowUsers ${user%?}*|-|echo in
+AllowUsers the user at the client's address|AllowUsers $user@127.0.0.1|-|echo in
+AllowUsers the user at another network|AllowUsers $user@10.0.0.0/8|-|echo in
+AllowUsers the user, the client's address negated|AllowUsers $user@!127.0.0.1,*|-|echo in
+DenyUsers naming the user|DenyUsers $user|-|echo in
+DenyUsers naming another, AllowUsers over two lines|DenyUsers nobody^AllowUsers nobody^AllowUsers $user|-|echo in
+DenyUsers ahead of AllowUsers|AllowUsers $user^DenyUsers $user|-|echo in
+AllowGroups the user's group|AllowGroups $grp|-|echo in
+AllowGroups another|AllowGroups x-ssh-no-such-group|-|echo in
+AllowGroups !group,*, one name and not a list|AllowGroups !$grp,*|-|echo in
+DenyGroups the user's group|DenyGroups $grp|-|echo in
+DenyGroups another, AllowGroups a pattern|DenyGroups x-ssh-no-such-group^AllowGroups ${grp%?}*|-|echo in
+ForceCommand|ForceCommand echo forced|-|echo asked
+ForceCommand, the command asked in SSH_ORIGINAL_COMMAND|ForceCommand echo \"was \$SSH_ORIGINAL_COMMAND\"|-|echo asked
+ForceCommand over a key's command=|ForceCommand echo config|command=\"echo key\" $kcline|echo asked
+ForceCommand none|ForceCommand none|-|echo asked
+ForceCommand internal-sftp, a command asked|ForceCommand internal-sftp|-|echo asked
+ForceCommand internal-sftp, a subsystem asked|Subsystem sftp /usr/libexec/sftp-server^ForceCommand internal-sftp|-|-s sftp"
+acx=$((port + 59))
+while IFS='|' read -r name lines ak args; do
+	aco=$((acx + 1))
+	if [ "$ak" = - ]; then printf '%s\n' "$kcline" > "$fx/ap/acak"; else printf '%s\n' "$ak" > "$fx/ap/acak"; fi
+	printf '%s\n' "$lines" | tr '^' '\n' > "$fx/ap/ac.conf"
+	"$X" -l ssh -- sshd -D -e -f "$fx/ap/ac.conf" -h "$fx/certhost" -p "$acx" -o ListenAddress=127.0.0.1 -o PidFile=none \
+		-o AuthorizedKeysFile="$fx/ap/acak" -o PasswordAuthentication=no -o LogLevel=VERBOSE > "$fx/x$acx.log" 2>&1 &
+	acxpid=$!
+	{ printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s/certhost\nAuthorizedKeysFile %s/ap/acak\nPidFile none\nUsePAM no\nStrictModes no\nPerSourcePenalties no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel VERBOSE\n' \
+		"$aco" "$fx" "$fx"; cat "$fx/ap/ac.conf"; } > "$fx/o$aco.conf"
+	/usr/sbin/sshd -D -e -f "$fx/o$aco.conf" > "$fx/o$aco.log" 2>&1 &
+	acopid=$!
+	started "$fx/x$acx.log" "$acx"; started "$fx/o$aco.log" "$aco"
+	case $args in -s*) a="-s 127.0.0.1 ${args#-s }" ;; *) a=$(case_args "$args") ;; esac
+	xo=$(akrun "$acx" "$a" "$fx/ap/kc"); oo=$(akrun "$aco" "$a" "$fx/ap/kc")
+	sleep 1
+	xg=$(aclines "$fx/x$acx.log" 1); og=$(aclines "$fx/o$aco.log" 1)
+	kill_tree "$acxpid"; kill "$acopid" 2>/dev/null; acxpid=; acopid=
+	if [ "$xo" = "$oo" ] && [ "$xg" = "$og" ]; then
+		echo "ok: access -- $name: $(printf '%s' "$xo" | tr '\n' ' ') ($(printf '%s\n' "$xg" | grep -c .) log lines alike)"
+	else
+		printf 'x-ssh:\n%s\n%s\nOpenSSH:\n%s\n%s\n' "$xo" "$xg" "$oo" "$og" > "$fx/client.err"
+		fail "access: $name"
+	fi
+	acx=$((acx + 2))
+done <<CASES
+$accases
+CASES
+
 # ssh-keygen -s: x-ssh's and OpenSSH's sign the same keys with the same
 # arguments, under one time zone: what each says, its status, and what
 # OpenSSH's ssh-keygen -L reads of each certificate, compared; then a
@@ -1084,15 +1149,15 @@ fi
 kill_tree $xcertpid
 kill $ocertpid 2>/dev/null
 
-# test: -t passes this configuration, and refuses one with AllowUsers
+# test: -t passes this configuration, and refuses one with ChrootDirectory
 sshd -t > "$fx/test.out" 2>&1
 good=$?
-sshd -t -o AllowUsers="$user" > "$fx/test.bad" 2>&1
+sshd -t -o ChrootDirectory=/var/empty > "$fx/test.bad" 2>&1
 bad=$?
-if [ "$good" = 0 ] && [ "$bad" = 255 ] && grep -q 'allowusers is not served' "$fx/test.bad"; then
-	echo "ok: test -- -t passes a sound configuration and refuses AllowUsers"
+if [ "$good" = 0 ] && [ "$bad" = 255 ] && grep -q 'chrootdirectory is not served' "$fx/test.bad"; then
+	echo "ok: test -- -t passes a sound configuration and refuses ChrootDirectory"
 else
-	fail "test: -t gave $good, with AllowUsers $bad"; cat "$fx/test.out" "$fx/test.bad" >&2
+	fail "test: -t gave $good, with ChrootDirectory $bad"; cat "$fx/test.out" "$fx/test.bad" >&2
 fi
 
 # sealed: a host key under a passphrase refused as OpenSSH's sshd refuses

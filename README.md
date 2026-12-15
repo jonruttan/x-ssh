@@ -188,9 +188,14 @@ nistp521), for host keys and user keys, at either end.
   ClientAliveInterval, ClientAliveCountMax, ChannelTimeout (`global=`),
   AcceptEnv, Subsystem (`internal-sftp`, served in a child of the
   server, or a command run under the user's shell), SyslogFacility,
-  LogLevel.  A keyword that would restrict who
-  gets in -- AllowUsers, Match, ForceCommand and the like -- is refused
-  rather than passed over; an algorithm list that leaves out the one
+  LogLevel, AllowUsers, DenyUsers, AllowGroups and DenyGroups (a user's
+  name, case kept, and after an @ the client's address; a user's groups
+  by getgrouplist; checked before any key or password, as OpenSSH's
+  sshd checks them), ForceCommand (in place of the command asked, and of
+  a key's command=, the one asked kept as SSH_ORIGINAL_COMMAND;
+  internal-sftp served only for a subsystem).  A keyword that would
+  restrict who gets in -- Match, ChrootDirectory and the like -- is
+  refused rather than passed over; an algorithm list that leaves out the one
   served is refused.  Without `-D` it detaches, writing its PidFile; the
   log goes to syslog as `sshd`, or to standard error under `-e`, to a
   file under `-E`; `-d` serves one connection in the foreground; `-t`

@@ -52,11 +52,13 @@
 (import ssh/config ssh-config-read ssh-config-options ssh-config-first ssh-config-all ssh-config-faults
   ssh-config-time ssh-config-patterns? ssh-config-glob ssh-config-sshd-keywords
   ssh-config-line ssh-config-bad ssh-config-arg ssh-config-one ssh-config-choice ssh-config-yes? ssh-config-int-or-nil
-  ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-algorithms ssh-config-cidrs ssh-config-cidrs-take?)
+  ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-algorithms ssh-config-cidrs ssh-config-cidrs-take?
+  ssh-config-wild?)
 (import ssh/sys ssh-sys-me ssh-sys-local ssh-sys-after-op)
 (import ssh/known ssh-revoked-by ssh-revoked-why)
 
-(import x/core/doors obj-ref obj-set! str-byte-ref char->int str-byte-len str-make ffi-dlopen ffi-dlsym ptr-call)
+(import x/core/doors obj-ref obj-set! str-byte-ref char->int str-byte-len str-make ffi-dlopen ffi-dlsym ptr-call
+  ptr-ref ptr-ref-word ptr-set! ptr->str int->ptr str->ptr)
 (def %cvt (prim-ref (lit convert) (lit to)))
 
 (def %byte (fn (_ s i) (char->int (str-byte-ref s i))))
@@ -127,8 +129,7 @@
 ; given the value that leaves it off, since each would let in someone the
 ; configuration means to keep out.
 (def %refused
-  (list (pair "allowusers" "") (pair "denyusers" "") (pair "allowgroups" "") (pair "denygroups" "")
-        (pair "match" "") (pair "forcecommand" "none") (pair "chrootdirectory" "none")
+  (list (pair "match" "") (pair "chrootdirectory" "none")
         (pair "authenticationmethods" "any") (pair "permitopen" "any") (pair "permitlisten" "any")
         (pair "refuseconnection" "no") (pair "setenv" "none")))
 
@@ -213,6 +214,37 @@
 
 (def %or-none (fn (_ v) (if (null? v) "none" v)))
 
+; AllowUsers, DenyUsers, AllowGroups or DenyGroups, NAME as OpenSSH
+; spells it: every line's patterns, in order, as OpenSSH's sshd appends
+; them.  A line wants one; a user pattern may not be empty or have an
+; address after its last @ that does not read, a group pattern may not
+; be empty.
+(def %access-list
+  (fn (_ lines name)
+    (def kw (Str8 downcase name))
+    (def user? (if (%prefix? "allowu" kw) #t (%prefix? "denyu" kw)))
+    (List flat-map
+      (fn (_ l)
+        (def args (first (rest l)))
+        (when (null? args) (ssh-config-bad l (Str8 append "no " name " specified")))
+        (List for-each
+          (fn (_ a)
+            (def at (%last-at a))
+            (match
+              ((not user?) (when (= (Str8 length a) 0) (ssh-config-bad l (Str8 append "empty " name " pattern"))))
+              ((if (= (Str8 length a) 0) #t (if (null? at) #f (null? (%from-ok? (Str8 sub (+ at 1) (- (Str8 length a) at 1) a) "0.0.0.0"))))
+                (ssh-config-bad l (Str8 append "invalid " name " pattern: \"" a "\"")))
+              (#t ())))
+          args)
+        args)
+      (List filter (fn (_ l) (str=? (first l) kw)) lines))))
+
+; The index of the last @ in a, or ().
+(def %last-at
+  (fn (_ a)
+    ((fn (self i) (match ((< i 0) ()) ((= (str-byte-ref a i) #\@) i) (#t (self (- i 1)))))
+     (- (Str8 length a) 1))))
+
 ; The settings in force, from the lines in order: an alist.  Command-line
 ; Port lines, from -p or -o, stand in place of the file's.  Raises a
 ; label 'value Err whose message is OpenSSH's for a value it refuses.
@@ -273,6 +305,18 @@
           (pair (lit level) (ssh-config-choice lines "loglevel" (list "quiet" "fatal" "error" "info" "verbose" "debug" "debug1" "debug2" "debug3") "info"))
           (pair (lit tries) (ssh-config-count lines "maxauthtries" 6))
           (pair (lit accept) (List flat-map (fn (_ a) a) (ssh-config-all lines "acceptenv")))
+          (pair (lit allow-users) (%access-list lines "AllowUsers"))
+          (pair (lit deny-users) (%access-list lines "DenyUsers"))
+          (pair (lit allow-groups) (%access-list lines "AllowGroups"))
+          (pair (lit deny-groups) (%access-list lines "DenyGroups"))
+          (pair (lit force-command)
+            ((fn (_ l)
+               (match
+                 ((null? l) ())
+                 ((= (Str8 length (ssh-config-arg l)) 0) (ssh-config-bad l "ForceCommand missing argument."))
+                 ((str=? (Str8 downcase (ssh-config-arg l)) "none") ())
+                 (#t (ssh-config-arg l))))
+             (ssh-config-line lines "forcecommand")))
           (pair (lit subsystems) (%subsystems lines)))))
 
 ; The settings as -T prints them, a keyword and its value a line.
@@ -294,6 +338,7 @@
                 (Str8 append "passwordauthentication " (yn (%get s (lit password))))
                 (Str8 append "pubkeyauthentication " (yn (%get s (lit pubkey))))
                 (Str8 append "pubkeyacceptedalgorithms " (Str8 join "," (%get s (lit pubkey-algs))))
+                (Str8 append "forcecommand " (%or-none (%get s (lit force-command))))
                 (Str8 append "trustedusercakeys " (if (null? (%get s (lit user-cas))) "none" (%get s (lit user-cas))))
                 (Str8 append "authorizedprincipalsfile " (%or-none (%get s (lit principals-file))))
                 (Str8 append "authorizedprincipalscommand " (%or-none (%get s (lit principals-command))))
@@ -313,6 +358,10 @@
                 (Str8 append "syslogfacility " (Str8 upcase (%get s (lit facility))))
                 (Str8 append "loglevel " (Str8 upcase (%get s (lit level))))
                 (Str8 append "maxauthtries " (%num (%get s (lit tries)))))
+          (List map (fn (_ e) (Str8 append "allowusers " e)) (%get s (lit allow-users)))
+          (List map (fn (_ e) (Str8 append "denyusers " e)) (%get s (lit deny-users)))
+          (List map (fn (_ e) (Str8 append "allowgroups " e)) (%get s (lit allow-groups)))
+          (List map (fn (_ e) (Str8 append "denygroups " e)) (%get s (lit deny-groups)))
           (List map (fn (_ e) (Str8 append "acceptenv " e)) (%get s (lit accept)))
           (List map (fn (_ p) (Str8 append "subsystem " (first p) " " (Str8 join " " (rest p)))) (%get s (lit subsystems))))))))
 
@@ -437,6 +486,55 @@
       ((not (null? bad)) (refused (Str8 append "Certificate critical option \"" (first bad) "\" is not supported")))
       (#t (list (if (null? force) () (rest (first force))) cidrs
                 (has "permit-pty") (has "permit-port-forwarding") (has "permit-agent-forwarding"))))))
+
+; --- who may log in ---------------------------------------------------------
+
+; The names of the groups a user is in, gid the user's own: getgrouplist
+; and getgrgid through the FFI, as OpenSSH's ga_init reads them.
+(def %user-groups
+  (fn (_ user gid)
+    (def libc (ffi-dlopen () 1))
+    (def gs (str-make 4096))
+    (def ns (str-make 4))
+    (ptr-set! (str->ptr ns) 0 1024 4)
+    (ptr-call (ffi-dlsym libc "getgrouplist") user gid (str->ptr gs) (str->ptr ns))
+    (def n ((fn (_ n) (if (> n 1024) 1024 n)) (ptr-ref (str->ptr ns) 0 4)))
+    (def name
+      (fn (_ g)
+        (def r (ptr-call (ffi-dlsym libc "getgrgid") g))
+        (if (= r 0) () (ptr->str (int->ptr (ptr-ref-word (int->ptr r) 0))))))
+    (List filter str?
+      (List map (fn (_ i) (name (ptr-ref (str->ptr gs) (* 4 i) 4))) (List range 0 n)))))
+
+; Whether a pattern of AllowUsers or DenyUsers takes user from ip, as
+; OpenSSH's match_user: the user's name, case kept, and after the last @
+; patterns the address must pass, no name looked up.
+(def %user-pattern?
+  (fn (_ p user ip)
+    (def at (%last-at p))
+    (if (null? at) (ssh-config-wild? p user)
+      (if (ssh-config-wild? (Str8 sub 0 at p) user)
+        (eq? (%from-ok? (Str8 sub (+ at 1) (- (Str8 length p) at 1) p) ip) #t)
+        #f))))
+
+; Why AllowUsers, DenyUsers, AllowGroups and DenyGroups keep user, gid
+; the user's own, from ip out, in OpenSSH's words; () when they do not.
+(def %refusal
+  (fn (_ s user gid ip)
+    (def why (fn (_ because) (Str8 append "User " user " from " ip " not allowed because " because)))
+    (def allow-u (%get s (lit allow-users)))
+    (def allow-g (%get s (lit allow-groups)))
+    (def deny-g (%get s (lit deny-groups)))
+    (def groups (if (if (null? allow-g) (null? deny-g) #f) () (%user-groups user gid)))
+    ; each pattern one name or glob, case kept, as ga_match takes it
+    (def in? (fn (_ pats) (List any? (fn (_ g) (List any? (fn (_ p) (ssh-config-wild? p g)) pats)) groups)))
+    (match
+      ((List any? (fn (_ p) (%user-pattern? p user ip)) (%get s (lit deny-users))) (why "listed in DenyUsers"))
+      ((if (null? allow-u) #f (not (List any? (fn (_ p) (%user-pattern? p user ip)) allow-u))) (why "not listed in AllowUsers"))
+      ((if (if (null? allow-g) (null? deny-g) #f) #f (null? groups)) (why "not in any group"))
+      ((in? deny-g) (why "a group is listed in DenyGroups"))
+      ((if (null? allow-g) #f (not (in? allow-g))) (why "none of user's groups are listed in AllowGroups"))
+      (#t ()))))
 
 ; --- authorized principals --------------------------------------------------
 ;
@@ -1125,6 +1223,7 @@
     (%send c sa)
     (def me (ssh-sys-me))
     (def anyone (= (Sys getuid) 0))
+    (def refusal-said (Vector make 1 ()))
     (def root-key? (fn (_ user) (if (str=? user "root") (List any? (fn (_ v) (str=? v (%get s (lit root)))) (list "yes" "prohibit-password")) #t)))
     ((fn (self failures)
        (def fail
@@ -1144,11 +1243,18 @@
        (def user (ssh-get-text in))
        (def service (ssh-get-text in))
        (def method (ssh-get-text in))
+       (def upw (if (str=? method "none") () (%passwd user)))
+       (def refused (if (null? upw) () (%refusal s user (List ref 2 upw) (first (Str8 split " " from)))))
        (match
          ((str=? method "none") (do (%failure c s) (self failures)))
          ((if anyone (null? (%entry "/etc/passwd" user)) (not (str=? user me)))
            (do (%log (if (null? (%entry "/etc/passwd" user)) (Str8 append "Invalid user " user " from " from)
                        (Str8 append "User " user " from " from " not allowed because this server serves only " me)))
+               (fail user #t)))
+         ; AllowUsers and the rest, said once a connection as OpenSSH's
+         ; sshd says it
+         ((not (null? refused))
+           (do (when (null? (%rn refusal-said 1)) (do (%log refused) (%rn! refusal-said 1 #t)))
                (fail user #t)))
          ((if (%get s (lit password)) (str=? method "password") #f)
            (if (%password-ok in user from s)
@@ -1295,7 +1401,8 @@
 ; accept, as (NAME . VALUE), 11 the Subsystem lines, 12 whether
 ; AllowAgentForwarding serves the client's agent, 13 the forwarded
 ; agent's socket as (FD PATH DIRECTORY), or (), 14 whether a terminal may
-; be had, 15 the command forced in place of the one asked, or ().
+; be had, 15 the command forced in place of the one asked, as
+; (WHERE . COMMAND), or ().
 (def %CHANNELS 1) (def %NEXT 2) (def %MOVED 3) (def %FORWARDING 4) (def %SESSION 5)
 (def %REMOTE 6) (def %GATEWAY 7) (def %LISTENERS 8) (def %ACCEPT 9) (def %ENV 10) (def %SUBSYSTEMS 11)
 (def %AGENT-OK 12) (def %AGENT 13) (def %PTY-OK 14) (def %FORCE 15) (def %OPENS 16) (def %LISTENS 17) (def %FROM 18)
@@ -1653,19 +1760,20 @@
                       (when (null? (%ch ch %PTY))
                         (do (Sys nonblock! (List ref 1 kid)) (%ch! ch %IN #t)))))
                 (%reply c ch want-reply (not (null? kid)))))
-            ; the command started: a certificate's force-command in place of
-            ; the one asked, which is kept as SSH_ORIGINAL_COMMAND -- forced
-            ; internal-sftp served for a subsystem and refused otherwise,
-            ; as OpenSSH's sshd has it
+            ; the command started: ForceCommand, or a key's forced
+            ; command, in place of the one asked, which is kept as
+            ; SSH_ORIGINAL_COMMAND -- forced internal-sftp served for a
+            ; subsystem and refused otherwise, as OpenSSH's sshd has it
             (def start!
               (fn (_ command original subsystem)
                 (def pty (%ch ch %PTY))
                 (def home (%home (ssh-sys-me)))
-                (def force (%rn run %FORCE))
+                (def forced (%rn run %FORCE))
+                (def force (if (null? forced) () (rest forced)))
                 (def env (if (if (null? force) #t (null? original)) (%rn run %ENV)
                            (List append (%rn run %ENV) (list (pair "SSH_ORIGINAL_COMMAND" original)))))
                 (def words (if (null? force) () (%words force)))
-                (unless (null? force) (%debug (Str8 append "Forced command (key-option) '" force "'")))
+                (unless (null? force) (%debug (Str8 append "Forced command " (first forced) " '" force "'")))
                 (match
                   ((null? force) (started! (%spawn command sock env pty (%ch ch %TERM) home) pty))
                   ((if (null? words) #f (str=? (first words) "internal-sftp"))
@@ -1798,7 +1906,12 @@
     (%rn! run %LISTENERS ()) (%rn! run %ACCEPT (%get s (lit accept))) (%rn! run %ENV ())
     (%rn! run %SUBSYSTEMS (%get s (lit subsystems)))
     (%rn! run %AGENT-OK (if (List ref 3 grant) (%get s (lit agent)) #f)) (%rn! run %AGENT ())
-    (%rn! run %PTY-OK (List ref 1 grant)) (%rn! run %FORCE (first grant))
+    (%rn! run %PTY-OK (List ref 1 grant))
+    ; ForceCommand before a key's own, as (WHERE . COMMAND), WHERE as
+    ; OpenSSH's sshd logs it
+    (%rn! run %FORCE (match ((not (null? (%get s (lit force-command)))) (pair "(config)" (%get s (lit force-command))))
+                            ((not (null? (first grant))) (pair "(key-option)" (first grant)))
+                            (#t ())))
     (%rn! run %OPENS (List ref 4 grant)) (%rn! run %LISTENS (List ref 5 grant))
     (%rn! run %FROM (guard (e (pair "" 0)) (Socket peer sock)))
     ; the forwarded agent's socket goes however the connection ends

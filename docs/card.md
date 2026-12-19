@@ -90,7 +90,7 @@ x -l ssh -- sshd -t -h /nosuch 2>&1 | sed 1q -> Unable to load host key: /nosuch
 | run as root            | serves any user in `/etc/passwd`, as that user   |
 | `~/.ssh/authorized_keys` | the keys a user may sign in with               |
 | `Subsystem sftp internal-sftp` | SFTP, served in a child of the server    |
-| `AllowUsers` `Match` `ForceCommand` | refused, not passed over            |
+| `Match` `ChrootDirectory` | refused, not passed over                      |
 
 ## Copying
 

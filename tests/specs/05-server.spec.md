@@ -219,7 +219,7 @@ before the last one; a line whose options do not read is passed over.
              (%kc (list "AuthorizedKeysCommand none"))
              (%kc (list "AuthorizedKeysCommand keys"))
              (%kc (list "AuthorizedKeysCommand /bin/keys"))
-             (%kc (list "AuthorizedKeysCommand /bin/keys" "AuthorizedKeysCommandUser"))
+             (%kc (list "AuthorizedKeysCommand /bin/keys" "AuthorizedKeysCommandUser \"\""))
              (%klo (list (pair "/bin/keys %u" "# c\n\nssh-ed25519 AAAA one\nno-pty ssh-rsa BBBB\nnope\n")))))
 ```
 ---
@@ -242,7 +242,7 @@ before the last one; a line whose options do not read is passed over.
              (%ac (list "AllowUsers a@10.0.0.1/8"))
              (%ac (list "AllowUsers \"\""))
              (%ac (list "DenyGroups \"\""))
-             (%ac (list "AllowGroups"))))
+             (%ac (list "AllowGroups # none"))))
 ```
 ---
     ((("a" "b@10.0.0.0/8" "c") ("d") ("g,!h") ("k") "echo  \"x y\"") (() () () () ()) "command-line: line 1: invalid AllowUsers pattern: \"a@10.0.0.1/8\"" "command-line: line 1: invalid AllowUsers pattern: \"\"" "command-line: line 1: empty DenyGroups pattern" "command-line: line 1: no AllowGroups specified")

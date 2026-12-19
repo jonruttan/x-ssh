@@ -19,7 +19,11 @@
 ; directory the file's kind lives in, `*` and `?` matching names.
 ;
 ; A line is (KEYWORD ARGS ORIGIN): the keyword lowercased, its arguments
-; as written, and where it came from, "FILE: line N", for messages.
+; as written, and where it came from, "FILE: line N", for messages.  A
+; keyword with no argument is ("" () ORIGIN KEYWORD), kept whether its
+; Host or Match holds or not, the keyword as written, for
+; ssh-config-faults to refuse, lowercased for the client and kept for
+; the server, as OpenSSH names it.
 
 (module ssh/config)
 
@@ -38,7 +42,8 @@
 
 ; A line's words: the keyword, to a space or an `=`, then the arguments,
 ; a quoted one whole, or a command keyword's one argument, the rest of
-; the line.  () for a blank line or a comment.
+; the line.  () for a blank line or a comment; (KEYWORD . bare) for a
+; keyword with nothing after it, an `=` aside.
 (def ssh-config-words
   (fn (_ line)
     (def n (Str8 length line))
@@ -62,13 +67,14 @@
           (def j (skip kend))
           (def from (if (if (< j n) (= (at j) #\=) #f) (+ j 1) j))
           (def kw (Str8 sub i0 (- kend i0) line))
-          (pair kw
-                (if (List any? (fn (_ c) (str=? c (Str8 downcase kw))) %command-keywords)
-                  ; a command: the rest of the line as written, trailing space aside
-                  (do (def a (skip from))
-                      (def e ((fn (self i) (if (if (> i a) (%space? (at (- i 1))) #f) (self (- i 1)) i)) n))
-                      (if (>= a e) () (list (Str8 sub a (- e a) line))))
-                  (args from ())))))))
+          (if (>= (skip from) n) (pair kw 'bare)
+            (pair kw
+                  (if (List any? (fn (_ c) (str=? c (Str8 downcase kw))) %command-keywords)
+                    ; a command: the rest of the line as written, trailing space aside
+                    (do (def a (skip from))
+                        (def e ((fn (self i) (if (if (> i a) (%space? (at (- i 1))) #f) (self (- i 1)) i)) n))
+                        (list (Str8 sub a (- e a) line)))
+                    (args from ()))))))))
 
 ; Whether a pattern matches a string: `*` any run of characters, `?` any
 ; one.
@@ -239,6 +245,8 @@
              (def kw (if (null? ws) () (Str8 downcase (first ws))))
              (match
                ((null? ws) (self (rest lines) (+ no 1) active acc))
+               ((if (pair? (rest ws)) #f (not (null? (rest ws))))
+                 (self (rest lines) (+ no 1) active (pair (list "" () origin (first ws)) acc)))
                ((if (null? host) #f (str=? kw "host"))
                  (self (rest lines) (+ no 1) (ssh-config-patterns? (rest ws) host) acc))
                ((if (null? host) #f (str=? kw "match"))
@@ -278,7 +286,7 @@
 ; What is wrong with lines, as messages: a keyword OpenSSH does not know,
 ; unless ignore patterns match it, and one this program does not serve
 ; given other than the value that leaves it off, or one of the values it
-; serves when the refusal lists them.
+; serves when the refusal lists them; first, a keyword with nothing after it.
 (def ssh-config-faults
   (fn (_ lines known refused ignore)
     (List flat-map
@@ -286,6 +294,9 @@
         (def kw (first l))
         (def r (List find (fn (_ r) (str=? (first r) kw)) refused))
         (match
+          ((> (List length l) 3)
+            (list (Str8 append (List ref 2 l) ": no argument after keyword \""
+                    (if (same? known ssh-config-ssh-keywords) (Str8 downcase (List ref 3 l)) (List ref 3 l)) "\"")))
           ((not (List any? (fn (_ k) (str=? k kw)) known))
             (if (if (null? ignore) #f (ssh-config-patterns? ignore kw)) ()
               (list (Str8 append (List ref 2 l) ": Bad configuration option: " kw))))

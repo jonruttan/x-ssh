@@ -46,6 +46,8 @@
 #            -Q -l say what OpenSSH's do; each refusal as OpenSSH's
 #   config   ssh -G for a Host block's Hostname, Port and User, as
 #            OpenSSH's ssh -G prints them
+#   empty    a keyword with no argument refused, an unheld Host block's
+#            too, as OpenSSH's ssh refuses it
 #   forward  -N -L: a local port carried through the Dropbear to its own
 #            ssh port, two connections in turn reading its version line
 #   remote   -N -R: the Dropbear listens, its connections come here and
@@ -451,6 +453,20 @@ if [ -n "$ours" ] && [ "$ours" = "$theirs" ]; then
 	echo "ok: config -- ssh -G settles a Host block as OpenSSH's does"
 else
 	fail "config: x-ssh '$ours', OpenSSH '$theirs'"
+fi
+
+# empty: a keyword with nothing after it refused, in a Host block that
+# does not hold too, its name lowercased and the status as OpenSSH's
+printf 'Host nomatch\n  User\nHost *\n  Port=\n  FrobNicate\n' > "$fx/empty_config"
+norm() { tr -d '\r' | sed -e 's|^.*line \([0-9]*\): |line \1: |' -e 's|^.*: terminating|terminating|'; }
+HOME="$home" "$X" -l ssh -- ssh -F "$fx/empty_config" -G gw > "$fx/empty.ours" 2>&1; s=$?
+ours="$(norm < "$fx/empty.ours") status $s"
+ssh -F "$fx/empty_config" -G gw > "$fx/empty.theirs" 2>&1; s=$?
+theirs="$(norm < "$fx/empty.theirs") status $s"
+if [ -n "$ours" ] && [ "$ours" = "$theirs" ]; then
+	echo "ok: empty -- a keyword with no argument is refused as OpenSSH's ssh refuses it"
+else
+	fail "empty: x-ssh said '$ours', OpenSSH '$theirs'"
 fi
 
 # forward: -N -L, a local port carried through the Dropbear to its own

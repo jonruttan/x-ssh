@@ -82,6 +82,8 @@
 #   test      -t passes a sound configuration and refuses ChrootDirectory
 #   sealed    a host key under a passphrase refused as OpenSSH's sshd refuses
 #             it (sshd -t, beside the system's /usr/sbin/sshd)
+#   empty     a keyword with no argument refused as OpenSSH's sshd refuses
+#             it, its name as written
 #   background  ssh-keygen -A makes the host keys; a server started without
 #             -D returns at once, writes its PidFile and serves dbclient
 #
@@ -1172,6 +1174,20 @@ if [ -n "$ours" ] && [ "$ours" = "$theirs" ]; then
 	echo "ok: sealed -- a host key under a passphrase is refused as OpenSSH's sshd refuses it"
 else
 	fail "sealed: x-ssh said '$ours', OpenSSH '$theirs'"
+fi
+
+# empty: a keyword with nothing after it refused, its name as written,
+# in OpenSSH's words and with its status
+printf 'Port 22\nAllowUsers\nFrobNicate=\nForceCommand  \n' > "$fx/empty.conf"
+norm() { tr -d '\r' | sed -e 's|^.*line \([0-9]*\): |line \1: |' -e 's|^.*: terminating|terminating|'; }
+"$X" -l ssh -- sshd -t -f "$fx/empty.conf" -h "$fx/hostkey" > "$fx/empty.ours" 2>&1; s=$?
+ours="$(norm < "$fx/empty.ours") status $s"
+/usr/sbin/sshd -t -f "$fx/empty.conf" -h "$fx/hostkey" > "$fx/empty.theirs" 2>&1; s=$?
+theirs="$(norm < "$fx/empty.theirs") status $s"
+if [ -n "$ours" ] && [ "$ours" = "$theirs" ]; then
+	echo "ok: empty -- a keyword with no argument is refused as OpenSSH's sshd refuses it"
+else
+	fail "empty: x-ssh said '$ours', OpenSSH '$theirs'"
 fi
 
 # background: ssh-keygen -A making the host keys under a prefix, a server

@@ -91,3 +91,14 @@ holds.
 ```
 ---
     ("command-line: line 1: Bad configuration option: frob" "command-line: line 1: allowusers is not served")
+
+### a keyword with nothing after it, an `=` aside: its name as written for the server, lowercased for the client
+
+```ssh
+(import ssh/config ssh-config-options ssh-config-read ssh-config-faults ssh-config-sshd-keywords ssh-config-ssh-keywords)
+(def ls (ssh-config-options (list "Port=" "FrobNicate" "Port # a comment" "Port \"\"" "ForceCommand   ")))
+(write (list (ssh-config-faults ls ssh-config-sshd-keywords () ())
+             (ssh-config-faults (ssh-config-read "Host elsewhere\nUser\n" "config" "h" "u" "u" "") ssh-config-ssh-keywords () ())))
+```
+---
+    (("command-line: line 1: no argument after keyword \"Port\"" "command-line: line 1: no argument after keyword \"FrobNicate\"" "command-line: line 1: no argument after keyword \"ForceCommand\"") ("config: line 2: no argument after keyword \"user\""))

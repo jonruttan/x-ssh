@@ -766,12 +766,12 @@
 
 ; The peer's KEXINIT read: each list must share a name with ours, the MAC
 ; lists only for a cipher without its own tag.  The client's list leads,
-; whichever side reads it.  Answers (WRONG-GUESS CHOSEN EXT ZIP): whether a
-; guessed packet that must be discarded follows; the kex, host key, the
-; two ciphers and the two MACs agreed (a MAC () under an AEAD cipher),
-; client-to-server first; whether the client asked for extension
+; whichever side reads it.  Answers (WRONG-GUESS CHOSEN EXT ZIP STRICT):
+; whether a guessed packet that must be discarded follows; the kex, host
+; key, the two ciphers and the two MACs agreed (a MAC () under an AEAD
+; cipher), client-to-server first; whether the client asked for extension
 ; negotiation (RFC 8308); the two compressions agreed, client-to-server
-; first.
+; first; whether the peer offers a strict exchange.
 (def %read-kexinit
   (fn (_ c p server? hostkeys)
     (def in (ssh-in (first p) 17 (- (rest p) 17)))
@@ -807,7 +807,8 @@
       (if follows
         (if (str=? (first kex) (first chosen)) (not (str=? (first hk) (List ref 1 chosen))) #t)
         #f))
-    (list wrong-guess (List append chosen (list mc ms)) (List any? (fn (_ n) (str=? n "ext-info-c")) kex) zs)))
+    (list wrong-guess (List append chosen (list mc ms)) (List any? (fn (_ n) (str=? n "ext-info-c")) kex) zs
+          (List any? (fn (_ n) (str=? n (if server? %strict-c %strict-s))) kex))))
 
 ; SHA-256 of what an OUT holds, as 32 bytes.
 (def %sha256-out
@@ -858,6 +859,62 @@
           (if (eq? (first m) 'sha256) (Sha256 jit!) (Sha512 jit!))))
     k))
 
+; --- strict key exchange ------------------------------------------------
+;
+; OpenSSH's answer to Terrapin (PROTOCOL 1.9, draft-miller-sshm-strict-kex):
+; the client lists kex-strict-c-v00@openssh.com among its kex algorithms,
+; the server kex-strict-s-v00@openssh.com, and when each lists the other's
+; the first exchange is strict.  KEXINIT must then be the first packet
+; read; until NEWKEYS is read, any packet the exchange does not want, a
+; DISCONNECT aside, gives the connection up; and each NEWKEYS sent or read
+; puts that way's sequence number back to 0.
+(def %strict-c "kex-strict-c-v00@openssh.com")
+(def %strict-s "kex-strict-s-v00@openssh.com")
+
+; The connection given up as OpenSSH gives it up: a DISCONNECT, protocol
+; error, saying why, then the error raised as OpenSSH logs it,
+; "Disconnecting ADDRESS port PORT: WHY", the address UNKNOWN and the port
+; 65535 off a socket.
+(def %violation!
+  (fn (_ c why)
+    (def text (Str8 append "strict KEX violation: " why))
+    (guard (e ())
+      (def out (ssh-out))
+      (ssh-put-byte out ssh-msg-disconnect)
+      (ssh-put-uint32 out 2)
+      (ssh-put-text out text)
+      (ssh-put-text out "")
+      (def r (ssh-out-run out))
+      (ssh-send-packet! c (first r) (rest r)))
+    (def peer (guard (e (pair "UNKNOWN" 65535)) (Socket peer (%slot c 1))))
+    (Err raise 'value (Str8 append "Disconnecting " (first peer) " port "
+                                   ((prim-ref (lit convert) (lit to)) (rest peer) (Type named STRING) 10) ": " text) ())))
+
+; The exchange's next packet, which must be of type t: under a strict one
+; the very next packet, a DISCONNECT raised as ever and any other type a
+; violation; otherwise as ssh-expect! takes it.
+(def %kex-expect!
+  (fn (_ c strict t what)
+    (if (not strict) (ssh-expect! c t what)
+      (do (def seq (%slot c 4))
+          (def p (ssh-recv-packet! c))
+          (def got (%byte (first p) 0))
+          (when (= got ssh-msg-disconnect) (%transport-packet! c p))
+          (def num (fn (_ n) ((prim-ref (lit convert) (lit to)) n (Type named STRING) 10)))
+          (unless (= got t)
+            (%violation! c (Str8 append "unexpected packet type " (num got) " (seqnr " (num seq) ")")))
+          p))))
+
+; Whether the peer's KEXINIT, just read, makes the exchange strict; when
+; it does, that KEXINIT must have been the first packet read.
+(def %strict?
+  (fn (_ c kx)
+    (def strict (List ref 4 kx))
+    (when strict
+      (do (ssh-trace c "strict key exchange")
+          (unless (= (%slot c 4) 1) (%violation! c "KEXINIT was not the first packet"))))
+    strict))
+
 ; The whole exchange: KEXINIT both ways, our ephemeral key out, the
 ; server's back with its host key and signature over the exchange hash,
 ; the hash checked, NEWKEYS both ways, and the keys in place after.
@@ -865,11 +922,12 @@
 (def ssh-kex!
   (fn (_ c hostkeys)
     ; ext-info-c asks the server for its server-sig-algs (RFC 8308 2.1)
-    (def ic (%kexinit c hostkeys (list "ext-info-c")))
+    (def ic (%kexinit c hostkeys (list "ext-info-c" %strict-c)))
     (ssh-send-packet! c (first ic) (rest ic))
     (def is (ssh-expect! c ssh-msg-kexinit "KEXINIT"))
     (def kx (%read-kexinit c is #f hostkeys))
     (def chosen (List ref 1 kx))
+    (def strict (%strict? c kx))
     (%agreed-compression! c (List ref 3 kx) #f)
     (def k (ssh-random 32))
     (def qc (X25519 base k))
@@ -878,7 +936,7 @@
     (ssh-put-string init qc 0 32)
     (def ir (ssh-out-run init))
     (ssh-send-packet! c (first ir) (rest ir))
-    (def reply (ssh-expect! c ssh-msg-kex-ecdh-reply "KEX_ECDH_REPLY"))
+    (def reply (%kex-expect! c strict ssh-msg-kex-ecdh-reply "KEX_ECDH_REPLY"))
     ; string K_S, string Q_S, string the signature
     (def in (ssh-in (first reply) 1 (- (rest reply) 1)))
     (def ks-run (ssh-get-string in))
@@ -910,7 +968,9 @@
     (ssh-put-byte nk ssh-msg-newkeys)
     (def nr (ssh-out-run nk))
     (ssh-send-packet! c (first nr) (rest nr))
-    (ssh-expect! c ssh-msg-newkeys "NEWKEYS")
+    (when strict (%slot! c 3 0))
+    (%kex-expect! c strict ssh-msg-newkeys "NEWKEYS")
+    (when strict (%slot! c 4 0))
     ; K as an mpint, as the derivation hashes it
     (def kout (ssh-out))
     (ssh-put-mpint kout shared 0 32)
@@ -942,17 +1002,18 @@
   (fn (_ c ids allowed)
     (def offered (List filter (fn (_ a) (List any? (fn (_ x) (str=? x a)) allowed))
                    (List flat-map %host-algs ids)))
-    (def is (%kexinit c offered ()))
+    (def is (%kexinit c offered (list %strict-s)))
     (ssh-send-packet! c (first is) (rest is))
     (def ic (ssh-expect! c ssh-msg-kexinit "KEXINIT"))
     (def agreed (%read-kexinit c ic #t offered))
+    (def strict (%strict? c agreed))
     (%agreed-compression! c (List ref 3 agreed) #t)
     (def alg (List ref 1 (List ref 1 agreed)))
     (def id (List find (fn (_ i) (List any? (fn (_ a) (str=? a alg)) (%host-algs i))) ids))
     (def blob (ssh-pubkey-blob (ssh-identity-pubkey id)))
     ; a client that guessed another exchange sent its packet already
-    (when (first agreed) (ssh-next-packet! c))
-    (def init (ssh-expect! c ssh-msg-kex-ecdh-init "KEX_ECDH_INIT"))
+    (when (first agreed) (if strict (ssh-recv-packet! c) (ssh-next-packet! c)))
+    (def init (%kex-expect! c strict ssh-msg-kex-ecdh-init "KEX_ECDH_INIT"))
     (def qc (ssh-get-bytes (ssh-in (first init) 1 (- (rest init) 1))))
     (def k (ssh-random 32))
     (def qs (X25519 base k))
@@ -986,7 +1047,9 @@
     (ssh-put-byte nk ssh-msg-newkeys)
     (def nr (ssh-out-run nk))
     (ssh-send-packet! c (first nr) (rest nr))
-    (ssh-expect! c ssh-msg-newkeys "NEWKEYS")
+    (when strict (%slot! c 3 0))
+    (%kex-expect! c strict ssh-msg-newkeys "NEWKEYS")
+    (when strict (%slot! c 4 0))
     (def kout (ssh-out))
     (ssh-put-mpint kout shared 0 32)
     (def kmp (ssh-out-run kout))

@@ -8,6 +8,8 @@
 # host key and user key, the user's public half its authorized_keys.
 # Through it, each checked against what OpenSSH says or reads:
 #
+#   strict   a strict key exchange agreed (OpenSSH's PROTOCOL 1.9), the
+#            trace saying so, and a command run under the keys after
 #   forward  -N -L, a local port carried to the server's own ssh port,
 #            read once the server has sent its EXT_INFO and host keys
 #            and nothing more
@@ -91,6 +93,16 @@ readport() { (sleep 6) | nc -w 4 127.0.0.1 "$1" 2>/dev/null | head -c 16; }
 readsock() { (sleep 6) | nc -w 4 -U "$1" 2>/dev/null | head -c 16; }
 mode() { ls -l "$1" 2>/dev/null | cut -c1-10; }
 done_with() { kill_tree $cpid; cpid=; kill_tree $spid; spid=; }
+
+# strict: a strict key exchange agreed with OpenSSH's server (OpenSSH's
+# PROTOCOL 1.9), the trace saying so, and a command run under the keys
+# after, as it runs only if both ends put the sequence numbers back to 0
+got=$(xssh -v 127.0.0.1 'echo strict' < /dev/null 2> "$fx/client.err")
+if [ "$got" = strict ] && grep -q "strict key exchange" "$fx/client.err"; then
+	echo "ok: strict -- a strict key exchange agreed with OpenSSH's server, a command run after it"
+else
+	fail "strict: '$got'"
+fi
 
 # forward: -N -L to the server's own port
 xssh -N -L "$((port + 1)):127.0.0.1:$port" 127.0.0.1 < /dev/null 2> "$fx/client.err" &

@@ -26,6 +26,8 @@
 #             and back: OpenSSH's client, x-ssh's, and Dropbear's AES-CTR
 #   compression  -C: text and random bytes through `cat` and back under
 #             zlib@openssh.com, OpenSSH's client and x-ssh's
+#   strict    OpenSSH's client agrees a strict key exchange (OpenSSH's
+#             PROTOCOL 1.9), the sequence numbers reset at NEWKEYS
 #   sftp      OpenSSH's sftp and scp (SFTP) through Subsystem internal-sftp;
 #             sftp-server -R as a Subsystem command refuses a put; an
 #             unconfigured subsystem is refused, as the log says
@@ -80,6 +82,9 @@
 #             OpenSSH's sshd; ForceCommand, SSH_ORIGINAL_COMMAND, over a
 #             key's command=, none, and internal-sftp
 #   test      -t passes a sound configuration and refuses ChrootDirectory
+#   strict violations  a client breaking a strict key exchange with an
+#             IGNORE, before its KEXINIT and after, given up as OpenSSH's
+#             sshd gives it up: the DISCONNECT and the line logged
 #   sealed    a host key under a passphrase refused as OpenSSH's sshd refuses
 #             it (sshd -t, beside the system's /usr/sbin/sshd)
 #   empty     a keyword with no argument refused as OpenSSH's sshd refuses
@@ -116,7 +121,7 @@ knxpid=
 apcxpid=
 apnxpid=
 apopids=
-trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill_tree $xakpid; kill_tree $xrkpid; kill_tree $apfxpid; kill_tree $apcxpid; kill_tree $apnxpid; kill_tree $kcxpid; kill_tree $kfxpid; kill_tree $knxpid; kill_tree ${acxpid:-}; kill $bgpid ${ocertpid:-} ${oakpid:-} ${orkpid:-} ${apopids:-} ${kopids:-} ${acopid:-} 2>/dev/null; chmod -R u+rwx "$fx" 2>/dev/null; rm -rf "$fx"' EXIT
+trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill_tree $xakpid; kill_tree $xrkpid; kill_tree $apfxpid; kill_tree $apcxpid; kill_tree $apnxpid; kill_tree $kcxpid; kill_tree $kfxpid; kill_tree $knxpid; kill_tree ${acxpid:-}; kill_tree ${svxpid:-}; kill $bgpid ${ocertpid:-} ${oakpid:-} ${orkpid:-} ${apopids:-} ${kopids:-} ${acopid:-} ${svopid:-} 2>/dev/null; chmod -R u+rwx "$fx" 2>/dev/null; rm -rf "$fx"' EXIT
 "$db/dropbearkey" -t ed25519 -f "$fx/hostkey" > /dev/null 2>&1
 "$db/dropbearkey" -t ed25519 -f "$fx/dbkey" > /dev/null 2>&1
 ssh-keygen -q -t ed25519 -N '' -C x-ssh-server -f "$fx/osshkey"
@@ -297,6 +302,18 @@ if [ "$o" = "$zwant" ] && [ "$x" = "$zwant" ] && [ "$agreed" = 2 ]; then
 	echo "ok: compression -- -C carries $(wc -c < "$fx/z.in" | tr -d ' ') bytes both ways under zlib@openssh.com, for OpenSSH's client and x-ssh's"
 else
 	fail "compression: OpenSSH '$o', x-ssh '$x', wanted '$zwant'; zlib agreed $agreed ways"
+fi
+
+# strict: OpenSSH's client agrees a strict key exchange with this server
+# (OpenSSH's PROTOCOL 1.9), each way's sequence number put back to 0 at
+# NEWKEYS, and the command's output comes through under the keys after
+o=$(ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$port" -v -i "$fx/osshkey" "$user@127.0.0.1" 'echo in' < /dev/null 2> "$fx/strict.err")
+if [ "$o" = in ] && grep -q "will use strict KEX ordering" "$fx/strict.err" \
+	&& grep -q "resetting send seqnr" "$fx/strict.err" && grep -q "resetting read seqnr" "$fx/strict.err"; then
+	echo "ok: strict -- OpenSSH's client and this server agree a strict key exchange, the sequence numbers reset at NEWKEYS"
+else
+	tail -20 "$fx/strict.err" >> "$fx/client.err"
+	fail "strict: OpenSSH's client said '$o' over a strict key exchange"
 fi
 
 # sftp: Subsystem sftp internal-sftp served to OpenSSH's sftp (a file put
@@ -1161,6 +1178,36 @@ if [ "$good" = 0 ] && [ "$bad" = 255 ] && grep -q 'chrootdirectory is not served
 else
 	fail "test: -t gave $good, with ChrootDirectory $bad"; cat "$fx/test.out" "$fx/test.bad" >&2
 fi
+
+# strict violations: a client that offers a strict key exchange and
+# breaks it with an IGNORE, before its KEXINIT and after, given up by
+# this server as OpenSSH's sshd gives it up -- the DISCONNECT sent and the
+# line logged, its port aside
+peerx="$(cd "$(dirname "$0")" && pwd)/strict-peer.x"
+svx=$((port + 110))
+for when in before after; do
+	svo=$((svx + 1))
+	"$X" -l ssh -- sshd -D -e -f /dev/null -h "$fx/certhost" -p "$svx" -o ListenAddress=127.0.0.1 -o PidFile=none \
+		-o AuthorizedKeysFile=none > "$fx/sv$svx.log" 2>&1 &
+	svxpid=$!
+	printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s/certhost\nAuthorizedKeysFile none\nPidFile none\nUsePAM no\nPerSourcePenalties no\n' \
+		"$svo" "$fx" > "$fx/sv$svo.conf"
+	/usr/sbin/sshd -D -e -f "$fx/sv$svo.conf" > "$fx/sv$svo.log" 2>&1 &
+	svopid=$!
+	started "$fx/sv$svx.log" "$svx"; started "$fx/sv$svo.log" "$svo"
+	xo=$(STRICT_ROLE=client STRICT_PORT=$svx STRICT_WHEN=$when "$X" -q -l ssh -f "$peerx" 2>> "$fx/client.err")
+	oo=$(STRICT_ROLE=client STRICT_PORT=$svo STRICT_WHEN=$when "$X" -q -l ssh -f "$peerx" 2>> "$fx/client.err")
+	sleep 1
+	xg=$(tr -d '\r' < "$fx/sv$svx.log" | grep '^Disconnecting' | sed 's/ port [0-9]*:/ port P:/')
+	og=$(tr -d '\r' < "$fx/sv$svo.log" | grep '^Disconnecting' | sed 's/ port [0-9]*:/ port P:/')
+	kill_tree "$svxpid"; kill "$svopid" 2>/dev/null; svxpid=; svopid=
+	if [ -n "$xg" ] && [ "$xo" = "$oo" ] && [ "$xg" = "$og" ]; then
+		echo "ok: strict violations -- an IGNORE $when KEXINIT: $(printf '%s' "$xg")"
+	else
+		fail "strict violations: an IGNORE $when KEXINIT: x-ssh sent '$xo' and logged '$xg', OpenSSH '$oo' and '$og'"
+	fi
+	svx=$((svx + 2))
+done
 
 # sealed: a host key under a passphrase refused as OpenSSH's sshd refuses
 # it, in its words and with its status (its log ends a line CR LF on

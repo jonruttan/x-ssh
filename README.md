@@ -33,6 +33,11 @@ chacha20-poly1305@openssh.com, aes128-ctr, aes192-ctr, aes256-ctr,
 aes128-gcm@openssh.com and aes256-gcm@openssh.com, the CTR ciphers with
 hmac-sha2-256 or hmac-sha2-512, their -etm@openssh.com forms first;
 and zlib@openssh.com compression, once a user is in, at either end.
+The key exchange is strict when the peer offers it (OpenSSH's
+`kex-strict-c-v00@openssh.com` and `kex-strict-s-v00@openssh.com`, its
+answer to Terrapin): KEXINIT the first packet, nothing else until
+NEWKEYS, and the sequence numbers back to 0 after it, a peer that
+breaks it given up in OpenSSH's words.
 Authentication is by publickey and password, and from the client also
 keyboard-interactive (RFC 4256), with one session a
 connection: a command, or a shell on a terminal.  Keys and signatures:
@@ -303,9 +308,7 @@ container or x-os; where a connection has to be relied on, use OpenSSH.
   compared over every byte.
 - **Key exchange.**  One exchange a connection, curve25519-sha256.
   There is no second exchange, so a connection keeps its first keys
-  however long it lasts or however much it carries.  The strict key
-  exchange extension (`kex-strict-c-v00@openssh.com`,
-  `kex-strict-s-v00@openssh.com`) is not offered.
+  however long it lasts or however much it carries.
 - **The server.**  A connection is authenticated in the process that
   then becomes the user (`initgroups`, `setgid`, `setuid`); there is no
   privilege separation.  PermitRootLogin defaults to

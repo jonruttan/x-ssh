@@ -46,6 +46,9 @@
 #            -Q -l say what OpenSSH's do; each refusal as OpenSSH's
 #   config   ssh -G for a Host block's Hostname, Port and User, as
 #            OpenSSH's ssh -G prints them
+#   strict violations  a server breaking a strict key exchange (OpenSSH's
+#            PROTOCOL 1.9) with an IGNORE, before its KEXINIT and after,
+#            given up as OpenSSH's client gives it up
 #   empty    a keyword with no argument refused, an unheld Host block's
 #            too, as OpenSSH's ssh refuses it
 #   forward  -N -L: a local port carried through the Dropbear to its own
@@ -86,7 +89,7 @@ kill_tree() {
 }
 dbpid=
 fwdpid=
-trap 'kill $dbpid 2>/dev/null; kill_tree $fwdpid; rm -rf "$fx"' EXIT
+trap 'kill $dbpid ${svpid:-} 2>/dev/null; kill_tree $fwdpid; rm -rf "$fx"' EXIT
 "$db/dropbearkey" -t ed25519 -f "$fx/hostkey" > /dev/null 2>&1
 ssh-keygen -q -t ed25519 -N '' -C x-ssh-oracle -f "$fx/userkey"
 cp "$fx/userkey.pub" "$fx/authorized_keys"
@@ -454,6 +457,35 @@ if [ -n "$ours" ] && [ "$ours" = "$theirs" ]; then
 else
 	fail "config: x-ssh '$ours', OpenSSH '$theirs'"
 fi
+
+# strict violations: a server that offers a strict key exchange and
+# breaks it with an IGNORE, before its KEXINIT and after, given up by
+# this client as OpenSSH's gives it up -- the DISCONNECT sent, what it
+# says, its port aside, and its status
+peerx="$(cd "$(dirname "$0")" && pwd)/strict-peer.x"
+svp=$((port + 60))
+for when in before after; do
+	for who in x o; do
+		STRICT_ROLE=server STRICT_PORT=$svp STRICT_WHEN=$when "$X" -q -l ssh -f "$peerx" > "$fx/sv$who.peer" 2>> "$fx/client.err" &
+		svpid=$!
+		i=0
+		while ! grep -q listening "$fx/sv$who.peer" 2>/dev/null && [ $i -lt 300 ]; do i=$((i + 1)); sleep 1; done
+		if [ $who = x ]; then cl="$X -l ssh -- ssh"; else cl=ssh; fi
+		# shellcheck disable=SC2086
+		HOME="$home" $cl -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+			-p "$svp" 127.0.0.1 true < /dev/null > "$fx/sv$who.out" 2>&1
+		echo "status $?" >> "$fx/sv$who.out"
+		wait $svpid; svpid=
+		svp=$((svp + 1))
+	done
+	xs=$(tr -d '\r' < "$fx/svx.out" | grep -v '^x: no current state image' | sed 's/ port [0-9]*:/ port P:/')
+	os=$(tr -d '\r' < "$fx/svo.out" | sed 's/ port [0-9]*:/ port P:/')
+	if [ "$xs" = "$os" ] && [ "$(cat "$fx/svx.peer")" = "$(cat "$fx/svo.peer")" ] && grep -q 'strict KEX violation' "$fx/svx.peer"; then
+		echo "ok: strict violations -- an IGNORE $when KEXINIT: $(printf '%s' "$xs" | tr '\n' ' ')"
+	else
+		fail "strict violations: an IGNORE $when KEXINIT: x-ssh '$xs' and sent '$(cat "$fx/svx.peer")', OpenSSH '$os' and '$(cat "$fx/svo.peer")'"
+	fi
+done
 
 # empty: a keyword with nothing after it refused, in a Host block that
 # does not hold too, its name lowercased and the status as OpenSSH's

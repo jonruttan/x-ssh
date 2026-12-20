@@ -2064,16 +2064,21 @@
     (def from (Str8 append (first peer) " port " (%num (rest peer))))
     (%log-at "verbose" (Str8 append "Connection from " from))
     (def c (ssh-open fd ()))
+    ; why it ended before a user was in, when the transport gave it up
+    ; in OpenSSH's words: "Disconnecting ..."
+    (def why (Vector make 1 ()))
     (def got
-      (guard (e ())
+      (guard (e (do (%rn! why 1 (Err text e)) ()))
         (ssh-exchange-versions! c)
         (ssh-algorithms! c (%get s (lit ciphers)) (%get s (lit macs)))
         (ssh-compression! c (if (%get s (lit compression)) (list "none" ssh-zlib) (list "none")))
         (ssh-kex-server! c keys (%get s (lit hostkey-algs)))
         (%authenticate c s from (%conn-id fd peer))))
     (def user (if (null? got) () (first got)))
+    (def said (%rn why 1))
     (if (null? user)
-      (%log (Str8 append "Connection closed by " from " [preauth]"))
+      (%log (Str8 append (if (if (null? said) #f (%prefix? "Disconnecting " said)) said (Str8 append "Connection closed by " from))
+                         " [preauth]"))
       (do (def done (Str8 append "Disconnected from user " user " " from))
           (%log (guard (e (match ((str=? (Err text e) "keepalive") (Str8 append "Timeout, client not responding from user " user " " from))
                                  ((str=? (Err text e) "idle") (Str8 append done ": the channels were idle past ChannelTimeout"))

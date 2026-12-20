@@ -307,7 +307,7 @@ fi
 # strict: OpenSSH's client agrees a strict key exchange with this server
 # (OpenSSH's PROTOCOL 1.9), each way's sequence number put back to 0 at
 # NEWKEYS, and the command's output comes through under the keys after
-o=$(ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$port" -v -i "$fx/osshkey" "$user@127.0.0.1" 'echo in' < /dev/null 2> "$fx/strict.err")
+o=$(ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$port" -vvv -i "$fx/osshkey" "$user@127.0.0.1" 'echo in' < /dev/null 2> "$fx/strict.err")
 if [ "$o" = in ] && grep -q "will use strict KEX ordering" "$fx/strict.err" \
 	&& grep -q "resetting send seqnr" "$fx/strict.err" && grep -q "resetting read seqnr" "$fx/strict.err"; then
 	echo "ok: strict -- OpenSSH's client and this server agree a strict key exchange, the sequence numbers reset at NEWKEYS"

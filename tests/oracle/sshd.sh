@@ -10,6 +10,10 @@
 #
 #   strict   a strict key exchange agreed (OpenSSH's PROTOCOL 1.9), the
 #            trace saying so, and a command run under the keys after
+#   rekey    another key exchange: this client starting them under
+#            RekeyLimit, by its bytes, under -C, and by its interval when
+#            idle; a second server under RekeyLimit starting them; the
+#            bytes whole
 #   forward  -N -L, a local port carried to the server's own ssh port,
 #            read once the server has sent its EXT_INFO and host keys
 #            and nothing more
@@ -56,7 +60,7 @@ kill_tree() {
 dpid=
 cpid=
 spid=
-trap 'kill $dpid ${cpid2:-} ${upid:-} 2>/dev/null; kill_tree $cpid; kill_tree $spid; rm -rf "$fx"' EXIT
+trap 'kill $dpid ${cpid2:-} ${upid:-} ${rkpid:-} 2>/dev/null; kill_tree $cpid; kill_tree $spid; rm -rf "$fx"' EXIT
 ssh-keygen -q -t ed25519 -N '' -f "$fx/hostkey"
 ssh-keygen -q -t ed25519 -N '' -C x-ssh-sshd -f "$fx/userkey"
 cp "$fx/userkey.pub" "$fx/authorized_keys"
@@ -102,6 +106,43 @@ if [ "$got" = strict ] && grep -q "strict key exchange" "$fx/client.err"; then
 	echo "ok: strict -- a strict key exchange agreed with OpenSSH's server, a command run after it"
 else
 	fail "strict: '$got'"
+fi
+
+# rekey: another key exchange with OpenSSH's server, this client starting
+# them under RekeyLimit 64K, with -C and without, and by its interval
+# over an idle session; then a second server under RekeyLimit 64K
+# starting them; what went through `cat` whole, and the trace counting
+# them
+awk 'BEGIN { for (i = 0; i < 20000; i++) printf "line %d of the rekeyed text\n", i }' > "$fx/rk.in"
+head -c 100000 /dev/urandom >> "$fx/rk.in"
+rkwant=$(cksum < "$fx/rk.in")
+got=$(xssh -v -o RekeyLimit=64K 127.0.0.1 cat < "$fx/rk.in" 2> "$fx/client.err" | cksum)
+gotc=$(xssh -v -C -o RekeyLimit=64K 127.0.0.1 cat < "$fx/rk.in" 2> "$fx/rekeyc.err" | cksum)
+nc=$(grep -c "another key exchange" "$fx/rekeyc.err")
+n=$(grep -c "another key exchange" "$fx/client.err")
+idle=$(xssh -v -o "RekeyLimit=default 2" 127.0.0.1 'sleep 5; echo idle' < /dev/null 2> "$fx/rekeyi.err")
+ni=$(grep -c "another key exchange" "$fx/rekeyi.err")
+if [ "$got" = "$rkwant" ] && [ "$n" -gt 1 ] && [ "$gotc" = "$rkwant" ] && [ "$nc" -gt 1 ] && [ "$idle" = idle ] && [ "$ni" -gt 0 ]; then
+	echo "ok: rekey -- this client starts another key exchange, $n by RekeyLimit's bytes, $nc under -C, $ni by its interval over an idle session"
+else
+	cat "$fx/rekeyc.err" "$fx/rekeyi.err" >> "$fx/client.err"
+	fail "rekey: this client's RekeyLimit: '$got', '$gotc' under -C, wanted '$rkwant', $n and $nc exchanges; idle said '$idle', $ni exchanges"
+fi
+rkport=$((port + 20))
+sed -e "s/^Port .*/Port $rkport/" -e "s|^PidFile .*|PidFile $fx/rk.pid|" "$fx/sshd_config" > "$fx/rk_config"
+printf 'RekeyLimit 64K\nLogLevel DEBUG1\n' >> "$fx/rk_config"
+"$sshd" -D -e -f "$fx/rk_config" > "$fx/rk.log" 2>&1 &
+rkpid=$!
+waitport "$rkport"
+got=$(HOME="$home" "$X" -l ssh -- ssh $(printf '%s' "$opts" | sed "s/-p $port/-p $rkport/") -v 127.0.0.1 cat < "$fx/rk.in" 2> "$fx/client.err" | cksum)
+n=$(grep -c "another key exchange" "$fx/client.err")
+sent=$(grep -c "SSH2_MSG_KEXINIT sent" "$fx/rk.log")
+kill $rkpid 2>/dev/null; rkpid=
+if [ "$got" = "$rkwant" ] && [ "$n" -gt 1 ] && [ "$sent" -gt 2 ]; then
+	echo "ok: rekey -- OpenSSH's server starts another key exchange, $n of them, the bytes through whole"
+else
+	tail -5 "$fx/rk.log" >> "$fx/client.err"
+	fail "rekey: OpenSSH's server's RekeyLimit: '$got', wanted '$rkwant', $n exchanges, $sent KEXINITs sent"
 fi
 
 # forward: -N -L to the server's own port

@@ -83,14 +83,22 @@
 ;        14 whether it is a control socket's in proxy mode (see ssh-open-mux)
 ;        15 the algorithms agreed, as ssh-agreed answers them, or ()
 ;        16 when the connection was opened, in seconds
-;        17 its traffic, as ssh-traffic answers it
+;        17 its traffic, as ssh-traffic answers it | 18 compression (below)
+;        19 after the first key exchange, (KEXINIT . EXCHANGE): a fn making
+;           this end's KEXINIT for another, and one running the rest of it
+;           from both KEXINITs (see "another key exchange")
+;        20 this end's KEXINIT while another exchange runs, or ()
+;        21 the packets held while it runs, the last first
+;        22 the limits that start one, as ssh-rekey-limits! sets them, or ()
+;        23 whether the first exchange was strict | 24 when the keys were put
+;           in place, in seconds
 
 (def %slot (fn (_ c i) (obj-ref c i)))
 (def %slot! (fn (_ c i v) (obj-set! c i v)))
 
 (def ssh-open
   (fn (_ fd trace)
-    (def c (Vector make 18 ()))
+    (def c (Vector make 24 ()))
     (%slot! c 1 fd)
     (%slot! c 2 (pair (str-make 0) 0))
     (%slot! c 3 0)
@@ -99,6 +107,7 @@
     (%slot! c 13 (pair ssh-cipher-names ssh-mac-names))
     (%slot! c 16 (Sys now))
     (%slot! c 17 (Vector make 6 0))
+    (%slot! c 23 #f)
     (%slot! c 18 (%compression-new))
     c))
 
@@ -140,12 +149,21 @@
     (obj-set! t (+ at 2) (+ (obj-ref t (+ at 2)) total))))
 
 ; The keys in place: the algorithms kept, each way's packets and blocks
-; counted afresh.
+; counted afresh, the time kept.
 (def %keyed!
   (fn (_ c agreed)
     (%slot! c 15 agreed)
+    (%slot! c 24 (Sys now))
     (def t (%slot c 17))
-    (List for-each (fn (_ i) (obj-set! t i 0)) (list 1 2 4 5))))
+    (List for-each (fn (_ i) (obj-set! t i 0)) (list 1 2 4 5))
+    ; a stream running starts again under the new keys, its header and
+    ; all, as OpenSSH's starts at each NEWKEYS once a user is in
+    (def z (%slot c 18))
+    (unless (null? z)
+      (do (unless (null? (obj-ref z %Z-DEFLATE))
+            (do (obj-set! z %Z-DEFLATE (Deflate stream)) (obj-set! z %Z-HEAD-OUT #t)))
+          (unless (null? (obj-ref z %Z-INFLATE))
+            (do (obj-set! z %Z-INFLATE (Inflate stream)) (obj-set! z %Z-HEAD-IN 2)))))))
 
 ; --- compression -------------------------------------------------------------
 
@@ -207,6 +225,15 @@
     (obj-set! z %Z-SERVER server?)
     (obj-set! z %Z-OUT (List ref (if server? 1 0) zs))
     (obj-set! z %Z-IN (List ref (if server? 0 1) zs))))
+
+; The compressions an exchange agreed: the first's kept, another's the
+; same, as the streams go on across it.
+(def %compression-agreed!
+  (fn (_ c zs server? initial)
+    (def z (%slot c 18))
+    (if initial (%agreed-compression! c zs server?)
+      (unless (if (str=? (obj-ref z %Z-OUT) (List ref (if server? 1 0) zs)) (str=? (obj-ref z %Z-IN) (List ref (if server? 0 1) zs)) #f)
+        (Err raise 'value "ssh: another key exchange agreed other compression" ())))))
 
 ; A payload compressed: (BUF . LEN), the payload itself when there is no
 ; stream out.
@@ -483,8 +510,19 @@
 ; padded to the cipher's block, eight under none and chacha, sixteen
 ; under AES, with at least four bytes of padding, the length field
 ; counted toward the alignment only where it is enciphered with the
-; rest; then in the clear or under the keys.
+; rest; then in the clear or under the keys.  While another key
+; exchange runs, a packet that is not the exchange's is held, and sent
+; under the new keys once they are in place (as OpenSSH holds it); and
+; once one has gone, another exchange starts when a limit says it is due.
 (def ssh-send-packet!
+  (fn (_ c plain m)
+    (def type (%byte plain 0))
+    (if (if (null? (%slot c 20)) #f (%held? type))
+      (%slot! c 21 (pair (pair (ssh-copy plain 0 m) m) (%slot c 21)))
+      (do (%send-packet! c plain m)
+          (when (if (%held? type) (%rekey-due? c) #f) (%rekey-start! c))))))
+
+(def %send-packet!
   (fn (_ c plain m)
     (def type (%byte plain 0))
     (def zp (%deflated c plain m))
@@ -585,18 +623,21 @@
     (def p (%inflated c (pair (ssh-copy body 1 (- len 1 pad)) (- len 1 pad))))
     (when (if (= (%byte (first p) 0) ssh-msg-userauth-success) (not (obj-ref (%slot c 18) %Z-SERVER)) #f)
       (unless (%slot c 14) (%compression-start! c)))
+    (when (%rekey-due? c) (%rekey-start! c))
     p))
 
 ; The next packet that is the transport's business handled here, any
 ; other handed back: IGNORE, DEBUG and EXT_INFO dropped, a DISCONNECT
-; raised with its message; a GLOBAL_REQUEST is the channel layer's to
-; answer.  #t for a packet handled here.
+; raised with its message, a KEXINIT after the first exchange the start
+; of another, run here to its end; a GLOBAL_REQUEST is the channel
+; layer's to answer.  #t for a packet handled here.
 (def %transport-packet!
   (fn (_ c p)
     (def t (%byte (first p) 0))
     (match
       ((= t ssh-msg-ignore) #t)
       ((= t ssh-msg-debug) #t)
+      ((if (= t ssh-msg-kexinit) (not (null? (%slot c 19))) #f) (do (%rekey! c p) #t))
       ; extensions (RFC 8308): server-sig-algs kept, the rest passed over
       ((= t ssh-msg-ext-info)
         (do (def in (ssh-in (first p) 1 (- (rest p) 1)))
@@ -647,9 +688,10 @@
 ; receiving; the connection is given up after ServerAliveCountMax or
 ; ClientAliveCountMax intervals without receiving anything; the global
 ; ChannelTimeout without data either way closes it.  One connection a
-; process.
-(def ssh-clock-sent 1) (def ssh-clock-recv 2) (def ssh-clock-data 3) (def %ASKED 4)
-(def %clock (Vector make 4 0))
+; process; its connection, once ssh-rekey-limits! names it, the one whose
+; RekeyLimit interval the wait counts toward too.
+(def ssh-clock-sent 1) (def ssh-clock-recv 2) (def ssh-clock-data 3) (def %ASKED 4) (def %REKEYING 5)
+(def %clock ((fn (_ v) (obj-set! v %REKEYING ()) v) (Vector make 5 0)))
 
 (def ssh-clock-mark! (fn (_ i) (obj-set! %clock i (Sys now))))
 
@@ -670,7 +712,8 @@
 
 ; How long a wait may last before a clock wants looking at, in
 ; milliseconds, or -1 for no limit: limits is (INTERVAL COUNT IDLE), an
-; interval or idle time of 0 for never.
+; interval or idle time of 0 for never; and RekeyLimit's interval, once
+; a packet has gone under the keys.
 (def ssh-wait-ms
   (fn (_ limits)
     (def now (Sys now))
@@ -679,13 +722,21 @@
       (List append
         (if (> k 0) (list (- (+ (obj-ref %clock ssh-clock-sent) k) now) (- (+ (obj-ref %clock ssh-clock-recv) k) now)
                           (- (+ (obj-ref %clock ssh-clock-recv) (* k n)) now)) ())
-        (if (> i 0) (list (- (+ (obj-ref %clock ssh-clock-data) i) now)) ())))
+        (if (> i 0) (list (- (+ (obj-ref %clock ssh-clock-data) i) now)) ())
+        ((fn (_ rc)
+           (if (null? rc) ()
+             (do (def secs (List ref 1 (%slot rc 22)))
+                 (def t (%slot rc 17))
+                 (if (if (> secs 0) (if (null? (%slot rc 20)) (not (if (= (obj-ref t 1) 0) (= (obj-ref t 4) 0) #f)) #f) #f)
+                   (list (- (+ (%slot rc 24) secs) now)) ()))))
+         (obj-ref %clock %REKEYING))))
     (if (null? dues) -1
       (do (def least (List fold (fn (_ a b) (if (< a b) a b)) (first dues) (rest dues)))
           (if (< least 0) 0 (* 1000 least))))))
 
 ; The clocks read: a keepalive asked when due, the connection given up
-; or closed when a limit has passed; the error's message names which.
+; or closed when a limit has passed, the error's message naming which;
+; and another key exchange started when RekeyLimit's interval is up.
 ; #t when a keepalive was asked, its answer the next to a request.
 (def ssh-clocks!
   (fn (_ c limits)
@@ -699,6 +750,7 @@
                      #f)
                  (do (%keepalive! c) #t)
                  #f))
+    (when (%rekey-due? c) (%rekey-start! c))
     (when (if (> i 0) (>= (- now (obj-ref %clock ssh-clock-data)) i) #f)
       (Err raise 'io "idle" ()))
     asked))
@@ -919,16 +971,29 @@
 ; server's back with its host key and signature over the exchange hash,
 ; the hash checked, NEWKEYS both ways, and the keys in place after.
 ; hostkeys are the host key algorithms offered, in the order preferred.
+; Another exchange, either end's to start, runs the same from its two
+; KEXINITs (see "another key exchange").
 (def ssh-kex!
   (fn (_ c hostkeys)
     ; ext-info-c asks the server for its server-sig-algs (RFC 8308 2.1)
     (def ic (%kexinit c hostkeys (list "ext-info-c" %strict-c)))
     (ssh-send-packet! c (first ic) (rest ic))
     (def is (ssh-expect! c ssh-msg-kexinit "KEXINIT"))
+    (%client-exchange! c hostkeys ic is #t)
+    (%slot! c 19 (pair (fn (_) (%kexinit c hostkeys ()))
+                       (fn (_ c ic is) (%client-exchange! c hostkeys ic is #f))))
+    c))
+
+; The client's exchange from the two KEXINITs on, the first when initial:
+; only the first may be strict, and it settles the host key and the
+; compression, which another must agree again.
+(def %client-exchange!
+  (fn (_ c hostkeys ic is initial)
     (def kx (%read-kexinit c is #f hostkeys))
     (def chosen (List ref 1 kx))
-    (def strict (%strict? c kx))
-    (%agreed-compression! c (List ref 3 kx) #f)
+    (def strict (if initial (%strict? c kx) #f))
+    (when initial (%slot! c 23 strict))
+    (%compression-agreed! c (List ref 3 kx) #f initial)
     (def k (ssh-random 32))
     (def qc (X25519 base k))
     (def init (ssh-out))
@@ -962,15 +1027,18 @@
     (unless (ssh-pubkey-verify? hostkey (list (first reply) (first sig-run) (rest sig-run)) (list h 0 32))
       (Err raise 'value "ssh: the host key's signature does not check" ()))
     (ssh-trace c (Str8 append "host key " (ssh-pubkey-type hostkey) " " (ssh-pubkey-base64 hostkey)))
-    (%slot! c 9 hostkey)
+    ; another exchange must be signed by the host key the first was
+    (if initial (%slot! c 9 hostkey)
+      (unless (str=? (ssh-pubkey-base64 hostkey) (ssh-pubkey-base64 (%slot c 9)))
+        (Err raise 'value "ssh: the server's host key changed in another key exchange" ())))
     (when (null? (%slot c 7)) (%slot! c 7 h))
     (def nk (ssh-out))
     (ssh-put-byte nk ssh-msg-newkeys)
     (def nr (ssh-out-run nk))
     (ssh-send-packet! c (first nr) (rest nr))
-    (when strict (%slot! c 3 0))
+    (when (%slot c 23) (%slot! c 3 0))
     (%kex-expect! c strict ssh-msg-newkeys "NEWKEYS")
-    (when strict (%slot! c 4 0))
+    (when (%slot c 23) (%slot! c 4 0))
     ; K as an mpint, as the derivation hashes it
     (def kout (ssh-out))
     (ssh-put-mpint kout shared 0 32)
@@ -997,7 +1065,8 @@
 ; under its -cert-v01@openssh.com algorithms, signed under the plain
 ; ones (PROTOCOL.certkeys) -- their algorithms that allowed
 ; names are offered, in
-; order, and the one agreed signs.
+; order, and the one agreed signs.  Another exchange runs the same from
+; its two KEXINITs, as the client's does.
 (def ssh-kex-server!
   (fn (_ c ids allowed)
     (def offered (List filter (fn (_ a) (List any? (fn (_ x) (str=? x a)) allowed))
@@ -1005,9 +1074,18 @@
     (def is (%kexinit c offered (list %strict-s)))
     (ssh-send-packet! c (first is) (rest is))
     (def ic (ssh-expect! c ssh-msg-kexinit "KEXINIT"))
+    (%server-exchange! c ids offered is ic #t)
+    (%slot! c 19 (pair (fn (_) (%kexinit c offered ()))
+                       (fn (_ c is ic) (%server-exchange! c ids offered is ic #f))))
+    c))
+
+; The server's exchange from the two KEXINITs on, as the client's.
+(def %server-exchange!
+  (fn (_ c ids offered is ic initial)
     (def agreed (%read-kexinit c ic #t offered))
-    (def strict (%strict? c agreed))
-    (%agreed-compression! c (List ref 3 agreed) #t)
+    (def strict (if initial (%strict? c agreed) #f))
+    (when initial (%slot! c 23 strict))
+    (%compression-agreed! c (List ref 3 agreed) #t initial)
     (def alg (List ref 1 (List ref 1 agreed)))
     (def id (List find (fn (_ i) (List any? (fn (_ a) (str=? a alg)) (%host-algs i))) ids))
     (def blob (ssh-pubkey-blob (ssh-identity-pubkey id)))
@@ -1047,9 +1125,9 @@
     (ssh-put-byte nk ssh-msg-newkeys)
     (def nr (ssh-out-run nk))
     (ssh-send-packet! c (first nr) (rest nr))
-    (when strict (%slot! c 3 0))
+    (when (%slot c 23) (%slot! c 3 0))
     (%kex-expect! c strict ssh-msg-newkeys "NEWKEYS")
-    (when strict (%slot! c 4 0))
+    (when (%slot c 23) (%slot! c 4 0))
     (def kout (ssh-out))
     (ssh-put-mpint kout shared 0 32)
     (def kmp (ssh-out-run kout))
@@ -1059,8 +1137,9 @@
     (ssh-trace c "keys in place")
     ; a client that asked for extensions is told the signature algorithms
     ; its key may sign with (RFC 8308 3.1): OpenSSH's signs with an RSA key
-    ; as rsa-sha2-256 or -512 only when the server names them
-    (when (List ref 2 agreed)
+    ; as rsa-sha2-256 or -512 only when the server names them; after the
+    ; first exchange only
+    (when (if initial (List ref 2 agreed) #f)
       (do (def ext (ssh-out))
           (ssh-put-byte ext ssh-msg-ext-info)
           (ssh-put-uint32 ext 1)
@@ -1069,6 +1148,98 @@
           (def er (ssh-out-run ext))
           (ssh-send-packet! c (first er) (rest er))))
     c))
+
+; --- another key exchange (RFC 4253 9) ---------------------------------------
+;
+; Once the first exchange is done either end may start another, by
+; sending a KEXINIT; the session id stays the first exchange's.  An end
+; that has sent its KEXINIT sends only the exchange's packets until its
+; NEWKEYS, holding the rest (as OpenSSH does, in ssh-send-packet!), and
+; reads what the other end sent before it saw that KEXINIT as ever.  The
+; other end's KEXINIT, read where any packet is read, runs the rest of
+; the exchange there, this end's KEXINIT sent first when it has not been;
+; the held packets go out under the new keys after.  The KEXINIT of
+; another offers neither ext-info-c nor a strict exchange, as OpenSSH's
+; does not.
+;
+; This end starts one, as OpenSSH does, only once a user is in
+; (ssh-rekey-limits!), and once a packet has gone either way under the
+; keys: after the interval RekeyLimit gives, if it gives one; after 2^31
+; packets either way; or after a way's most cipher blocks -- 2^32 for a
+; 16-byte block, 2^30 bytes' worth for an 8-byte one (chacha20-poly1305),
+; or RekeyLimit's bytes' worth when that is fewer.
+
+; Whether a packet type waits while another exchange runs: all but the
+; transport's own, and of those the service request and answer and
+; EXT_INFO.
+(def %held? (fn (_ t) (if (> t 49) #t (if (= t 5) #t (if (= t 6) #t (= t 7))))))
+
+; A cipher block under a way's keys, in bytes.
+(def %block-of (fn (_ k) (if (null? k) 8 (if (eq? (%k-cipher k) 'chacha) 8 16))))
+
+; A way's most cipher blocks before another exchange, under keys k and a
+; RekeyLimit of bytes, 0 for the cipher's own most.
+(def %max-blocks
+  (fn (_ k bytes)
+    (def b (%block-of k))
+    (def most (if (>= b 16) 4294967296 (int/ 1073741824 b)))
+    (if (if (> bytes 0) (< (int/ bytes b) most) #f) (int/ bytes b) most)))
+
+; Whether this end is to start another exchange now.
+(def %rekey-due?
+  (fn (_ c)
+    (def lim (%slot c 22))
+    (if (if (null? lim) #t (not (null? (%slot c 20)))) #f
+      (do (def t (%slot c 17))
+          (if (if (= (obj-ref t 1) 0) (= (obj-ref t 4) 0) #f) #f
+            (match
+              ((if (> (List ref 1 lim) 0) (>= (Sys now) (+ (%slot c 24) (List ref 1 lim))) #f) #t)
+              ((> (obj-ref t 1) 2147483648) #t)
+              ((> (obj-ref t 4) 2147483648) #t)
+              ((> (obj-ref t 2) (%max-blocks (%slot c 5) (first lim))) #t)
+              ((> (obj-ref t 5) (%max-blocks (%slot c 6) (first lim))) #t)
+              (#t #f)))))))
+
+; Another exchange started from this end: its KEXINIT kept and sent.
+(def %rekey-start!
+  (fn (_ c)
+    (def k ((first (%slot c 19))))
+    (%slot! c 20 k)
+    (ssh-trace c "another key exchange")
+    (ssh-send-packet! c (first k) (rest k))
+    k))
+
+; Another exchange run to its end from the other end's KEXINIT p, then
+; the packets held sent, in order.
+(def %rekey!
+  (fn (_ c p)
+    (def ours (if (null? (%slot c 20)) (%rekey-start! c) (%slot c 20)))
+    ((rest (%slot c 19)) c ours p)
+    (%slot! c 20 ())
+    (def held (List reverse (%slot c 21)))
+    (%slot! c 21 ())
+    (List for-each (fn (_ q) (ssh-send-packet! c (first q) (rest q))) held)))
+
+; A user is in: this end may start another exchange from now on, after
+; RekeyLimit's bytes, 0 for the cipher's own most, or its seconds, 0 for
+; no interval.  The connection is the one the clocks wait on.
+(def ssh-rekey-limits!
+  (fn (_ c bytes seconds)
+    (%slot! c 22 (list bytes seconds))
+    (obj-set! %clock %REKEYING c)))
+
+; What -O conninfo says of it, as OpenSSH words it: (BLOCKS-IN BLOCKS-OUT
+; INTERVAL NEXT) -- the most blocks each way, () under a RekeyLimit of no
+; bytes; the interval in seconds and when it next falls due, () for none.
+(def ssh-rekey-info
+  (fn (_ c)
+    (def lim (%slot c 22))
+    (def bytes (if (null? lim) 0 (first lim)))
+    (def secs (if (null? lim) 0 (List ref 1 lim)))
+    (list (if (= bytes 0) () (%max-blocks (%slot c 6) bytes))
+          (if (= bytes 0) () (%max-blocks (%slot c 5) bytes))
+          (if (= secs 0) () secs)
+          (if (= secs 0) () (+ (%slot c 24) secs)))))
 
 ; --- authentication (RFC 4252): publickey, of any type served, and password -
 
@@ -1221,4 +1392,4 @@
   ssh-exchange-versions! ssh-send-packet! ssh-recv-packet! ssh-next-packet! ssh-take-packet! ssh-expect! ssh-kex! ssh-kex-server! ssh-auth-service! ssh-auth-publickey-query! ssh-auth-publickey! ssh-auth-password! ssh-auth-kbdint!
   ssh-msg-disconnect ssh-msg-global-request ssh-msg-request-success ssh-msg-request-failure ssh-msg-service-request ssh-msg-service-accept
   ssh-msg-userauth-request ssh-msg-userauth-failure ssh-msg-userauth-success ssh-trace
-  ssh-clock-sent ssh-clock-recv ssh-clock-data ssh-clock-mark! ssh-clocks-start! ssh-wait-ms ssh-clocks!)
+  ssh-clock-sent ssh-clock-recv ssh-clock-data ssh-clock-mark! ssh-clocks-start! ssh-wait-ms ssh-clocks! ssh-rekey-limits! ssh-rekey-info)

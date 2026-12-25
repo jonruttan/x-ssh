@@ -31,6 +31,8 @@
 #   openssh  OpenSSH's ControlMaster: x-ssh's -O check, passenger, -W,
 #            -O proxy and its -R, -O forward and cancel, -O conninfo and
 #            channels as OpenSSH's client says them, and -O exit
+#   rekey    -O conninfo's rekey line under RekeyLimit, a master x-ssh's
+#            and one OpenSSH's, as OpenSSH's client asks each
 #   auto     ControlMaster auto: the first a master, the second its
 #            passenger
 #   none     -O with no master, no ControlPath, or a command not one of
@@ -287,6 +289,23 @@ for c in conninfo channels; do
 		"$(status xssh -S "$om" -O $c 127.0.0.1 2>&1 | said | info)" "$(status ossh -S "$om" -O $c 127.0.0.1 2>&1 | said | info)"
 done
 check "openssh -- x-ssh's -O exit" "$(xssh -S "$om" -O exit 127.0.0.1 2>&1 | said) $(gone "$om")" "Exit request sent. gone"
+wait $opid 2>/dev/null
+opid=
+
+# rekey: -O conninfo of a master under RekeyLimit 64K 1h, x-ssh's and
+# OpenSSH's, as OpenSSH's client asks each: the rekey line's blocks and
+# interval alike, when it next falls due aside
+rx="$fx/rx"; ro="$fx/ro"
+xssh -o "RekeyLimit=64K 1h" -M -S "$rx" -N 127.0.0.1 < /dev/null 2> "$fx/master.err" &
+cpid=$!
+ossh -o "RekeyLimit=64K 1h" -M -S "$ro" -N 127.0.0.1 < /dev/null 2> "$fx/omaster.err" &
+opid=$!
+waitsock "$rx"; waitsock "$ro"
+rline() { status ossh -S "$1" -O conninfo 127.0.0.1 2>&1 | said | grep '^  rekey ' | sed 's/, next [0-9T:-]*$/, next T/'; }
+xr=$(rline "$rx"); or=$(rline "$ro")
+check "rekey -- x-ssh's -O conninfo under RekeyLimit, as OpenSSH's: $or" "$xr" "$or"
+ossh -S "$ro" -O exit 127.0.0.1 > /dev/null 2>&1
+done_with
 wait $opid 2>/dev/null
 opid=
 

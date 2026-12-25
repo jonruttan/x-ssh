@@ -53,6 +53,7 @@ channeltimeout none
 syslogfacility AUTH
 loglevel INFO
 maxauthtries 6
+RekeyLimit 0 0
 ```
 
 ### the first value holds; a command-line Port stands in place of the file's

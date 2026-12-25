@@ -102,3 +102,17 @@ holds.
 ```
 ---
     (("command-line: line 1: no argument after keyword \"Port\"" "command-line: line 1: no argument after keyword \"FrobNicate\"" "command-line: line 1: no argument after keyword \"ForceCommand\"") ("config: line 2: no argument after keyword \"user\""))
+
+## RekeyLimit
+
+### a size, K M G T of 1024 each and a fraction before one, or default; then a time or none; refused in each end's words
+
+```ssh
+(import ssh/config ssh-config-options ssh-config-rekey-limit)
+(def r (fn (_ v server?) (guard (e (Err text e)) (ssh-config-rekey-limit (ssh-config-options (list (Str8 append "RekeyLimit " v))) server?))))
+(write (list (r "1M 1h" #t) (r "default none" #t) (r "1.5M" #f) (r "2T" #f) (r "0 10m" #t) (r "16" #t)
+             (ssh-config-rekey-limit () #t)
+             (r "15" #t) (r "abc" #t) (r "abc" #f) (r "1M abc" #f) (r "1.5" #t)))
+```
+---
+    ((1048576 3600) (0 0) (1572864 0) (2199023255552 0) (0 600) (16 0) (0 0) "command-line: line 1: RekeyLimit too small" "command-line: line 1: Bad RekeyLimit number 'abc': Invalid argument" "command-line: line 1: Bad number 'abc': Invalid argument" "command-line: line 1: invalid time value." "command-line: line 1: RekeyLimit too small")

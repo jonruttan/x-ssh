@@ -28,6 +28,9 @@
 #             zlib@openssh.com, OpenSSH's client and x-ssh's
 #   strict    OpenSSH's client agrees a strict key exchange (OpenSSH's
 #             PROTOCOL 1.9), the sequence numbers reset at NEWKEYS
+#   rekey     another key exchange: OpenSSH's client starting them under
+#             RekeyLimit, with -C and without; a server under RekeyLimit
+#             starting them by its bytes, and by its interval when idle
 #   sftp      OpenSSH's sftp and scp (SFTP) through Subsystem internal-sftp;
 #             sftp-server -R as a Subsystem command refuses a put; an
 #             unconfigured subsystem is refused, as the log says
@@ -121,7 +124,7 @@ knxpid=
 apcxpid=
 apnxpid=
 apopids=
-trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill_tree $xakpid; kill_tree $xrkpid; kill_tree $apfxpid; kill_tree $apcxpid; kill_tree $apnxpid; kill_tree $kcxpid; kill_tree $kfxpid; kill_tree $knxpid; kill_tree ${acxpid:-}; kill_tree ${svxpid:-}; kill $bgpid ${ocertpid:-} ${oakpid:-} ${orkpid:-} ${apopids:-} ${kopids:-} ${acopid:-} ${svopid:-} 2>/dev/null; chmod -R u+rwx "$fx" 2>/dev/null; rm -rf "$fx"' EXIT
+trap 'kill_tree $srvpid; kill_tree $fwdpid; kill_tree $xcertpid; kill_tree $xakpid; kill_tree $xrkpid; kill_tree $apfxpid; kill_tree $apcxpid; kill_tree $apnxpid; kill_tree $kcxpid; kill_tree $kfxpid; kill_tree $knxpid; kill_tree ${acxpid:-}; kill_tree ${svxpid:-}; kill_tree ${rkpid:-}; kill $bgpid ${ocertpid:-} ${oakpid:-} ${orkpid:-} ${apopids:-} ${kopids:-} ${acopid:-} ${svopid:-} 2>/dev/null; chmod -R u+rwx "$fx" 2>/dev/null; rm -rf "$fx"' EXIT
 "$db/dropbearkey" -t ed25519 -f "$fx/hostkey" > /dev/null 2>&1
 "$db/dropbearkey" -t ed25519 -f "$fx/dbkey" > /dev/null 2>&1
 ssh-keygen -q -t ed25519 -N '' -C x-ssh-server -f "$fx/osshkey"
@@ -314,6 +317,39 @@ if [ "$o" = in ] && grep -q "will use strict KEX ordering" "$fx/strict.err" \
 else
 	tail -20 "$fx/strict.err" >> "$fx/client.err"
 	fail "strict: OpenSSH's client said '$o' over a strict key exchange"
+fi
+
+# rekey: another key exchange, OpenSSH's client starting them under
+# RekeyLimit 64K against this server, with -C and without; then a second
+# server under RekeyLimit 64K 2 starting them, by its bytes and by its
+# interval over an idle session; what went through `cat` whole each time
+o=$(ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$port" -v -o RekeyLimit=64K \
+	-i "$fx/osshkey" "$user@127.0.0.1" cat < "$fx/z.in" 2> "$fx/rekey.err" | cksum)
+oc=$(ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$port" -v -C -o RekeyLimit=64K \
+	-i "$fx/osshkey" "$user@127.0.0.1" cat < "$fx/z.in" 2> "$fx/rekeyc.err" | cksum)
+sent=$(grep -c "SSH2_MSG_KEXINIT sent" "$fx/rekey.err"); sentc=$(grep -c "SSH2_MSG_KEXINIT sent" "$fx/rekeyc.err")
+if [ "$o" = "$zwant" ] && [ "$oc" = "$zwant" ] && [ "$sent" -gt 2 ] && [ "$sentc" -gt 2 ]; then
+	echo "ok: rekey -- OpenSSH's client starts another key exchange, $((sent - 1)) and $((sentc - 1)) under -C, and $(wc -c < "$fx/z.in" | tr -d ' ') bytes come back whole"
+else
+	tail -5 "$fx/rekey.err" "$fx/rekeyc.err" >> "$fx/client.err"
+	fail "rekey: OpenSSH's client '$o', '$oc' under -C, wanted '$zwant'; $sent and $sentc KEXINITs sent"
+fi
+rkport=$((port + 120))
+sshd -D -e -p "$rkport" -o "RekeyLimit=64K 2" > "$fx/rk.log" 2>&1 &
+rkpid=$!
+started "$fx/rk.log" "$rkport"
+o=$(ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$rkport" -v \
+	-i "$fx/osshkey" "$user@127.0.0.1" cat < "$fx/z.in" 2> "$fx/rekeys.err" | cksum)
+got=$(grep -c "SSH2_MSG_KEXINIT received" "$fx/rekeys.err")
+idle=$(ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$rkport" -v \
+	-i "$fx/osshkey" "$user@127.0.0.1" 'sleep 5; echo idle' < /dev/null 2> "$fx/rekeyi.err")
+goti=$(grep -c "SSH2_MSG_KEXINIT received" "$fx/rekeyi.err")
+kill_tree "$rkpid"; rkpid=
+if [ "$o" = "$zwant" ] && [ "$got" -gt 2 ] && [ "$idle" = idle ] && [ "$goti" -gt 1 ]; then
+	echo "ok: rekey -- this server starts another key exchange, $((got - 1)) by RekeyLimit's bytes, $((goti - 1)) by its interval over an idle session"
+else
+	tail -5 "$fx/rekeys.err" "$fx/rekeyi.err" >> "$fx/client.err"
+	fail "rekey: this server's RekeyLimit: '$o', wanted '$zwant', $got KEXINITs; idle said '$idle', $goti KEXINITs"
 fi
 
 # sftp: Subsystem sftp internal-sftp served to OpenSSH's sftp (a file put

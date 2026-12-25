@@ -29,7 +29,7 @@
 
 (import x/sys/file)
 
-(import x/core/doors str-byte-ref char->int)
+(import x/core/doors str-byte-ref char->int int/)
 (def %cvt (prim-ref (lit convert) (lit to)))
 (def %num (fn (_ n) (%cvt n (Type named STRING) 10)))
 
@@ -168,6 +168,53 @@
   (fn (_ lines kw default)
     (def l (ssh-config-line lines kw))
     (if (null? l) default ((fn (_ n) (if (null? n) (ssh-config-bad l "invalid time value.") n)) (ssh-config-time (ssh-config-arg l))))))
+
+; A size as OpenSSH's scan_scaled reads one: digits, a fraction (dropped
+; without a unit), and a unit K, M, G, T, P or E of 1024 each, either
+; case; () for one that is not.
+(def %scaled
+  (fn (_ t)
+    (def n (Str8 length t))
+    (def digit? (fn (_ c) (if (>= c #\0) (<= c #\9) #f)))
+    (def at (fn (_ i) (str-byte-ref t i)))
+    (def run (fn (self i) (if (if (< i n) (digit? (at i)) #f) (self (+ i 1)) i)))
+    (def whole-end (run 0))
+    (def dot (if (< whole-end n) (= (at whole-end) #\.) #f))
+    (def frac-end (if dot (run (+ whole-end 1)) whole-end))
+    (def units "bkmgtpe")
+    (def unit (if (= frac-end (- n 1)) (Str8 index-of (Str8 downcase (Str8 sub frac-end 1 t)) units) ()))
+    (def num (fn (_ a b) (if (= a b) 0 (ssh-config-int-or-nil (Str8 sub a (- b a) t)))))
+    (match
+      ((= whole-end 0) ())
+      ((if (< frac-end n) (null? unit) #f) ())
+      (#t (do (def mult ((fn (self k m) (if (= k 0) m (self (- k 1) (* m 1024)))) (if (null? unit) 0 unit) 1))
+              (def fd (- frac-end whole-end 1))
+              (def frac (if dot (num (+ whole-end 1) frac-end) 0))
+              (def ten ((fn (self k m) (if (= k 0) m (self (- k 1) (* m 10)))) (if dot fd 0) 1))
+              (+ (* (num 0 whole-end) mult) (int/ (* frac mult) ten)))))))
+
+; RekeyLimit's (BYTES SECONDS), as sshd_config(5) and ssh_config(5) give
+; them: a size or default, 0, then optionally a time or none, 0; a size
+; under 16 bytes refused, and a bad one in the words of the end reading
+; it -- the server's names the keyword, the client's does not.
+(def ssh-config-rekey-limit
+  (fn (_ lines server?)
+    (def l (ssh-config-line lines "rekeylimit"))
+    (if (null? l) (list 0 0)
+      (do (def args (first (rest l)))
+          (def a (ssh-config-arg l))
+          (def bytes
+            (if (str=? a "default") 0
+              ((fn (_ v)
+                 (match
+                   ((null? v) (ssh-config-bad l (Str8 append (if server? "Bad RekeyLimit number '" "Bad number '") a "': Invalid argument")))
+                   ((if (> v 0) (< v 16) #f) (ssh-config-bad l "RekeyLimit too small"))
+                   (#t v)))
+               (%scaled a))))
+          (def t (if (null? (rest args)) "none" (first (rest args))))
+          (list bytes
+                (if (str=? t "none") 0
+                  ((fn (_ s) (if (null? s) (ssh-config-bad l "invalid time value.") s)) (ssh-config-time t))))))))
 
 ; ChannelTimeout's global time, in seconds, 0 for none: the one channel
 ; timeout served is the one over every channel together.
@@ -420,5 +467,5 @@
   ssh-config-read ssh-config-options ssh-config-first ssh-config-all ssh-config-faults
   ssh-config-sshd-keywords ssh-config-ssh-keywords
   ssh-config-line ssh-config-bad ssh-config-arg ssh-config-one ssh-config-choice ssh-config-yes? ssh-config-int-or-nil
-  ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-algorithms
+  ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-rekey-limit ssh-config-algorithms
   ssh-config-ipv4 ssh-config-cidrs ssh-config-cidrs-take? ssh-config-glob)

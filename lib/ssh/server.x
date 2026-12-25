@@ -38,7 +38,7 @@
   ssh-send-packet! ssh-take-packet! ssh-expect! ssh-msg-service-request ssh-msg-service-accept
   ssh-msg-userauth-request ssh-msg-userauth-failure ssh-msg-userauth-success ssh-msg-disconnect
   ssh-msg-global-request ssh-msg-request-success ssh-msg-request-failure
-  ssh-clock-sent ssh-clock-recv ssh-clock-data ssh-clock-mark! ssh-clocks-start! ssh-wait-ms ssh-clocks!)
+  ssh-clock-sent ssh-clock-recv ssh-clock-data ssh-clock-mark! ssh-clocks-start! ssh-wait-ms ssh-clocks! ssh-rekey-limits!)
 (import ssh/keys ssh-identity-read-file ssh-key-wrong-passphrase)
 (import x/codec/ed25519)
 (import x/codec/crypt)
@@ -52,7 +52,7 @@
 (import ssh/config ssh-config-read ssh-config-options ssh-config-first ssh-config-all ssh-config-faults
   ssh-config-time ssh-config-patterns? ssh-config-glob ssh-config-sshd-keywords
   ssh-config-line ssh-config-bad ssh-config-arg ssh-config-one ssh-config-choice ssh-config-yes? ssh-config-int-or-nil
-  ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-algorithms ssh-config-cidrs ssh-config-cidrs-take?
+  ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-rekey-limit ssh-config-algorithms ssh-config-cidrs ssh-config-cidrs-take?
   ssh-config-wild?)
 (import ssh/sys ssh-sys-me ssh-sys-local ssh-sys-after-op)
 (import ssh/known ssh-revoked-by ssh-revoked-why)
@@ -300,6 +300,7 @@
           (pair (lit gateway) (ssh-config-choice lines "gatewayports" (list "no" "yes" "clientspecified") "no"))
           (pair (lit agent) (if (ssh-config-yes? lines "disableforwarding" #f) #f (ssh-config-yes? lines "allowagentforwarding" #t)))
           (pair (lit limits) (list (ssh-config-seconds lines "clientaliveinterval" 0) (ssh-config-count lines "clientalivecountmax" 3) (ssh-config-channel-timeout lines)))
+          (pair (lit rekey) (ssh-config-rekey-limit lines #t))
           (pair (lit facility) (ssh-config-choice lines "syslogfacility"
                                  (list "daemon" "user" "auth" "authpriv" "local0" "local1" "local2" "local3" "local4" "local5" "local6" "local7") "auth"))
           (pair (lit level) (ssh-config-choice lines "loglevel" (list "quiet" "fatal" "error" "info" "verbose" "debug" "debug1" "debug2" "debug3") "info"))
@@ -357,7 +358,9 @@
                 (Str8 append "channeltimeout " (if (= (List ref 2 limits) 0) "none" (Str8 append "global=" (%num (List ref 2 limits)))))
                 (Str8 append "syslogfacility " (Str8 upcase (%get s (lit facility))))
                 (Str8 append "loglevel " (Str8 upcase (%get s (lit level))))
-                (Str8 append "maxauthtries " (%num (%get s (lit tries)))))
+                (Str8 append "maxauthtries " (%num (%get s (lit tries))))
+                ; OpenSSH's -T capitalizes this one
+                (Str8 append "RekeyLimit " (%num (first (%get s (lit rekey)))) " " (%num (List ref 1 (%get s (lit rekey))))))
           (List map (fn (_ e) (Str8 append "allowusers " e)) (%get s (lit allow-users)))
           (List map (fn (_ e) (Str8 append "denyusers " e)) (%get s (lit deny-users)))
           (List map (fn (_ e) (Str8 append "allowgroups " e)) (%get s (lit allow-groups)))
@@ -1898,6 +1901,8 @@
     ; a write to a command gone fails rather than ending the connection
     ((fn (_ p) (unless (null? p) (Sys signal p (Sys sig-ign)))) (%signal-number "PIPE"))
     (ssh-clocks-start!)
+    ; another key exchange may be started from here on (RekeyLimit)
+    (ssh-rekey-limits! c (first (%get s (lit rekey))) (List ref 1 (%get s (lit rekey))))
     (%rn! run %CHANNELS ()) (%rn! run %NEXT 0) (%rn! run %MOVED 0)
     ; what the key's grant allows, within what the settings do
     (def port-ok (List ref 2 grant))

@@ -26,7 +26,7 @@
 (import ssh/bytes ssh-copy)
 (import ssh/transport ssh-open ssh-open-mux ssh-host-key ssh-engines! ssh-exchange-versions! ssh-kex!
   ssh-auth-service! ssh-auth-publickey-query! ssh-auth-publickey! ssh-auth-password! ssh-auth-kbdint! ssh-hostkey-names ssh-server-sig-algs
-  ssh-kex-names ssh-cipher-names ssh-mac-names ssh-algorithms! ssh-zlib ssh-compression! ssh-compression)
+  ssh-kex-names ssh-cipher-names ssh-mac-names ssh-algorithms! ssh-zlib ssh-compression! ssh-compression ssh-rekey-limits!)
 (import ssh/session ssh-session-run! ssh-session-control-listen ssh-disconnect!)
 (import ssh/keys ssh-key-file-sealed? ssh-key-wrong-passphrase ssh-identity-read-file ssh-pubkey-of-key-file)
 (import ssh/known ssh-known-name ssh-known-check ssh-known-types ssh-known-add! ssh-known-cas ssh-known-ca ssh-known-revoked ssh-revoked-by ssh-revoked-why)
@@ -37,7 +37,7 @@
 (import ssh/config ssh-config-read ssh-config-options ssh-config-first ssh-config-all ssh-config-faults
   ssh-config-tilde ssh-config-time ssh-config-patterns? ssh-config-ssh-keywords
   ssh-config-line ssh-config-bad ssh-config-arg ssh-config-one ssh-config-choice ssh-config-yes? ssh-config-int-or-nil
-  ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-algorithms)
+  ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-rekey-limit ssh-config-algorithms)
 (import ssh/sys ssh-sys-me ssh-sys-proxy ssh-sys-connect ssh-sys-output ssh-sys-after-op ssh-sys-hostname)
 (import ssh/mux ssh-mux-connect ssh-mux-greet! ssh-mux-info ssh-mux-alive? ssh-mux-command ssh-mux-terminate ssh-mux-stop-listening
   ssh-mux-open-session ssh-mux-open-stdio ssh-mux-wait ssh-mux-forward! ssh-mux-forward-key
@@ -440,6 +440,7 @@
           (pair (lit pubkey) (not (str=? (ssh-config-choice lines "pubkeyauthentication" (list "yes" "no" "unbound" "host-bound") "yes") "no")))
           (pair (lit prompts) (ssh-config-count lines "numberofpasswordprompts" 3))
           (pair (lit limits) (list (ssh-config-seconds lines "serveraliveinterval" 0) (ssh-config-count lines "serveralivecountmax" 3) (ssh-config-channel-timeout lines)))
+          (pair (lit rekey) (ssh-config-rekey-limit lines #f))
           (pair (lit gateway) gateway)
           (pair (lit forwards) (forwards "localforward" "Bad local forwarding specification"))
           (pair (lit remotes) (forwards "remoteforward" "Bad remote forwarding specification"))
@@ -492,6 +493,7 @@
                 (Str8 append "serveraliveinterval " (%num (first limits)))
                 (Str8 append "serveralivecountmax " (%num (List ref 1 limits)))
                 (Str8 append "channeltimeout " (if (= (List ref 2 limits) 0) "none" (Str8 append "global=" (%num (List ref 2 limits)))))
+                (Str8 append "rekeylimit " (%num (first (%get s (lit rekey)))) " " (%num (List ref 1 (%get s (lit rekey)))))
                 (Str8 append "ciphers " (Str8 join "," (%get s (lit ciphers))))
                 (Str8 append "macs " (Str8 join "," (%get s (lit macs))))
                 (Str8 append "gatewayports " (yn (%get s (lit gateway)))))
@@ -1371,6 +1373,8 @@
     ; the modes as they are before raw mode, for the server's terminal
     (def modes (if tty? (Term modes %stdin) ()))
     (def saved (if (if tty? local-tty #f) (Term raw! %stdin) ()))
+    ; a user is in: another key exchange may be started from here on
+    (ssh-rekey-limits! c (first (%get s (lit rekey))) (List ref 1 (%get s (lit rekey))))
     (def outcome
       (guard (e (pair (lit failed) (Err text e)))
         (pair (lit status)

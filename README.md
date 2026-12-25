@@ -306,9 +306,10 @@ container or x-os; where a connection has to be relied on, use OpenSSH.
   constant-time: `x25519.x`, `ed25519.x` and `ecdsa.x` say so of
   themselves, and no claim is made for RSA.  The ChaCha20-Poly1305 tag is
   compared over every byte.
-- **Key exchange.**  One exchange a connection, curve25519-sha256.
-  There is no second exchange, so a connection keeps its first keys
-  however long it lasts or however much it carries.
+- **Key exchange.**  curve25519-sha256 alone.  Another exchange is made
+  when the other end starts one, and started as OpenSSH starts one: once
+  a user is in, after `RekeyLimit`'s data or time, or by default after
+  1 GB under ChaCha20-Poly1305 or 64 GB under AES.
 - **The server.**  A connection is authenticated in the process that
   then becomes the user (`initgroups`, `setgid`, `setuid`); there is no
   privilege separation.  PermitRootLogin defaults to

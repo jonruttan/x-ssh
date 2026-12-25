@@ -47,7 +47,7 @@
 (import ssh/transport ssh-fd ssh-pending? ssh-send-packet! ssh-take-packet! ssh-msg-disconnect ssh-open-mux ssh-fill!
   ssh-msg-global-request ssh-msg-request-success ssh-msg-request-failure
   ssh-clock-sent ssh-clock-recv ssh-clock-data ssh-clock-mark! ssh-clocks-start! ssh-wait-ms ssh-clocks!
-  ssh-version-string ssh-peer-version ssh-started ssh-agreed ssh-traffic ssh-compression ssh-zlib)
+  ssh-version-string ssh-peer-version ssh-started ssh-agreed ssh-traffic ssh-compression ssh-zlib ssh-rekey-info)
 
 (import x/core/doors str-byte-ref char->int str-byte-len obj-ref obj-set! str-make str->ptr ptr-set! int/ int%)
 (def %byte (fn (_ s i) (char->int (str-byte-ref s i))))
@@ -811,8 +811,8 @@
 ; versions, the TCP ends when the connection is a TCP socket's, how long
 ; it has been open, the algorithms agreed, a MAC <implicit> under a
 ; cipher that authenticates itself and a pair said "IN in, OUT out" when
-; the two ways differ, no rekeying asked, and the traffic each way.  The
-; channels': each open channel's number, its name, and its state -- its
+; the two ways differ, the RekeyLimit in force, and the traffic each way.
+; The channels': each open channel's number, its name, and its state -- its
 ; kind, the server's number for it (nr before it has one), the window
 ; the server gives it, and whether its input and the server's side are
 ; open.  Names and the server's version may carry what the peer chose:
@@ -870,6 +870,38 @@
     (def o (if (null? out) "<implicit>" out))
     (if (str=? i o) i (Str8 append i " in, " o " out"))))
 
+; A unix time as OpenSSH's format_absolute_time says it, local:
+; YYYY-MM-DDTHH:MM:SS, the date by Hinnant's civil_from_days.
+(def %absolute-time
+  (fn (_ t)
+    (def off (rest (List find (fn (_ p) (eq? (first p) (lit offset))) (Sys zone t))))
+    (def s (+ t off))
+    (def days (int/ s 86400))
+    (def sod (- s (* days 86400)))
+    (def zd (+ days 719468))
+    (def era (int/ zd 146097))
+    (def doe (- zd (* era 146097)))
+    (def yoe (int/ (+ (- doe (int/ doe 1460)) (- (int/ doe 36524) (int/ doe 146096))) 365))
+    (def doy (- doe (- (+ (* 365 yoe) (int/ yoe 4)) (int/ yoe 100))))
+    (def mp (int/ (+ (* 5 doy) 2) 153))
+    (def d (+ (- doy (int/ (+ (* 153 mp) 2) 5)) 1))
+    (def m (if (< mp 10) (+ mp 3) (- mp 9)))
+    (def y (+ yoe (* era 400) (if (<= m 2) 1 0)))
+    (Str8 append (%num y) "-" (%pad2 m) "-" (%pad2 d) "T"
+                 (%pad2 (int/ sod 3600)) ":" (%pad2 (int% (int/ sod 60) 60)) ":" (%pad2 (int% sod 60)))))
+
+; The rekey line's words, as OpenSSH's connection_info_message has them:
+; "limit none" under a RekeyLimit of no bytes, else the most blocks each
+; way; "interval none", else the interval and when it next falls due.
+(def %rekey-text
+  (fn (_ c)
+    (def r (ssh-rekey-info c))
+    (Str8 append
+      (if (null? (first r)) "limit none" (Str8 append "limit blocks " (%both-ways (%num (first r)) (%num (List ref 1 r)))))
+      " "
+      (if (null? (List ref 2 r)) "interval none"
+        (Str8 append "interval " (%timeframe (List ref 2 r)) ", next " (%absolute-time (List ref 3 r)))))))
+
 
 ; a over b to three places, as %.3f says it; 0.000 when b is none
 (def %ratio
@@ -916,7 +948,7 @@
       "  cipher " (%both-ways (List ref 2 a) (List ref 3 a)) "\r\n"
       "  mac " (%both-ways (List ref 4 a) (List ref 5 a)) "\r\n"
       "  compression " (%both-ways (first z) (List ref 1 z)) "\r\n"
-      "  rekey limit none interval none\r\n"
+      "  rekey " (%rekey-text c) "\r\n"
       "  traffic " (way 4) " in, " (way 1) " out\r\n"
       (%compressed-info z))))
 

@@ -159,6 +159,23 @@ Run 'x -l ssh -- <program>' with one of these programs:
 ---
     ('exec "h" "true" ("BindAddress \"127.0.0.1\"" "EscapeChar \"^A\"" "ForkAfterAuthentication yes" "StdinNull yes") () () #f "log" #t ())
 
+### sshd's -4 and -6 are AddressFamily too
+
+```ssh
+(write (List map (fn (_ a) (List ref 2 (first (rest (ssh-plan a))))) (list (list "sshd" "-4") (list "sshd" "-46" "-p" "22"))))
+```
+---
+    (("AddressFamily inet") ("AddressFamily inet6" "Port 22"))
+
+### an ssh:// destination whose host has colons is refused, as OpenSSH refuses it; a bare IPv6 address is a host
+
+```ssh
+(import ssh/cli ssh-destination)
+(write (List map ssh-destination (list "::1" "u@fe80::1%en0" "ssh://[::1]:77" "ssh://::1" "ssh://u@h:77")))
+```
+---
+    ((() "::1" ()) ("u" "fe80::1%en0" ()) () () ("u" "h" "77"))
+
 ### -4 and -6 are AddressFamily inet and inet6, the last given winning
 
 ```ssh
@@ -222,6 +239,16 @@ Run 'x -l ssh -- <program>' with one of these programs:
 ```
 ---
     ("-x" "-oPermitLocalCommand=no" "-oClearAllForwardings=yes" "-oRemoteCommand=none" "-oRequestTTY=no" "-oForwardAgent=no" "-6" "-4")
+
+### a target's host and path: an IPv6 address in brackets, as OpenSSH's scp reads it; a slash or nothing before the colon a local file
+
+```ssh
+(import ssh/scp ssh-scp-client)
+(write (List map (eval (lit %remote) (module ssh/scp))
+  (list "h:p" "me@h:" "[::1]:/p:q" "me@[fe80::1%en0]:p" "a@b@h:p" "::1:p" ":p" "./a:b" "a/[b]:c" "plain" "[::1]" "[h]:p")))
+```
+---
+    ((() "h" "p") ("me" "h" ".") (() "::1" "/p:q") ("me" "fe80::1%en0" "p") ("a@b" "h" "p") () () () () () () (() "h" "p"))
 
 ## sftp
 

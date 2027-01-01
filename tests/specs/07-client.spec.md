@@ -268,16 +268,18 @@ tests/oracle/client.sh and tests/oracle/server.sh.
 ---
     ((126 1 30 94 'none ()) ("~" "\\^A" "\\^^" "\\^?" "none") "command-line: line 1: Bad escape character.")
 
-### AddressFamily inet6 is refused, IPv6 not being served; any and inet are not
+### a forward's IPv6 addresses in brackets; one without them, or unclosed, refused
 
 ```ssh
-(import ssh/config ssh-config-options ssh-config-faults ssh-config-ssh-keywords)
-(def %rf (eval (lit %refused) (module ssh/client)))
-(write (List map (fn (_ o) (ssh-config-faults (ssh-config-options (list o)) ssh-config-ssh-keywords %rf ()))
-  (list "AddressFamily any" "AddressFamily inet" "AddressFamily inet6")))
+(import ssh/client ssh-client-settings)
+(import ssh/config ssh-config-options)
+(def %v6 (fn (_ o)
+  (guard (e (e msg))
+    (rest (List find (fn (_ p) (eq? (first p) (lit forwards))) (ssh-client-settings (ssh-config-options (list (Str8 append "LocalForward " o))) "h" "u"))))))
+(write (List map %v6 (list "[::1]:80:[::2]:81" "80:[fe80::1%lo0]:81" "[::1]:80 [::2]:81" "80:::1:81" "[::1:80:h:81")))
 ```
 ---
-    (() () ("command-line: line 1: addressfamily is not served"))
+    ((("::1" 80 "::2" 81 "::1" () ())) (("localhost" 80 "fe80::1%lo0" 81 () () ())) (("::1" 80 "::2" 81 "::1" () ())) "command-line: line 1: Bad local forwarding specification '80:::1:81'" "command-line: line 1: Bad local forwarding specification '[::1:80:h:81'")
 
 ### -Q's answers: kex by either name, key-sig, the certificate types, an unknown query
 

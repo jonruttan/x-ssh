@@ -281,20 +281,33 @@
 
 ; --- the client: the ssh program spawned on two pipes -------------------------
 
-; [user@]host:path, or () for a local path.
+; [user@]host:path, the path "." when there is none, as (USER HOST PATH),
+; or () for a local file: no colon, or a slash or the start before it.  A
+; host in brackets, [::1], is an address with colons in it, the one that
+; counts the one after the bracket, as OpenSSH's colon() finds it.
 (def %remote
-  (fn (_ arg)
-    (def colon ((fn (self i) (if (= i (Str8 length arg)) ()
-                              (match ((= (char->int (str-byte-ref arg i)) 58) i)
-                                     ((= (char->int (str-byte-ref arg i)) 47) ())
-                                     (#t (self (+ i 1)))))) 0))
-    (if (if (null? colon) #t (= colon 0)) ()
-      (do (def hostpart (Str8 sub 0 colon arg))
-          (def path (Str8 sub (+ colon 1) (- (Str8 length arg) colon 1) arg))
-          (def at ((fn (self i) (if (< i 0) () (if (= (char->int (str-byte-ref hostpart i)) 64) i (self (- i 1)))))
-                   (- (Str8 length hostpart) 1)))
+  (fn (_ p)
+    (def n (Str8 length p))
+    (def is? (fn (_ i ch) (if (< i n) (str=? (Str8 sub i 1 p) ch) #f)))
+    (def colon
+      (if (is? 0 ":") ()
+        ((fn (self i bracket)
+           (def in (if bracket #t (if (is? i "@") (is? (+ i 1) "[") #f)))
+           (match ((>= i n) ())
+                  ((if in (if (is? i "]") (is? (+ i 1) ":") #f) #f) (+ i 1))
+                  ((if in #f (is? i ":")) i)
+                  ((is? i "/") ())
+                  (#t (self (+ i 1) in))))
+         0 (is? 0 "["))))
+    (if (null? colon) ()
+      (do (def hostpart (Str8 sub 0 colon p))
+          (def path (Str8 sub (+ colon 1) (- n colon 1) p))
+          (def at ((fn (self i) (if (< i 0) () (if (is? i "@") i (self (- i 1))))) (- colon 1)))
+          (def host (if (null? at) hostpart (Str8 sub (+ at 1) (- colon at 1) hostpart)))
+          (def hn (Str8 length host))
+          (def bare? (if (> hn 1) (if (str=? (Str8 sub 0 1 host) "[") (str=? (Str8 sub (- hn 1) 1 host) "]") #f) #f))
           (list (if (null? at) () (Str8 sub 0 at hostpart))
-                (if (null? at) hostpart (Str8 sub (+ at 1) (- (Str8 length hostpart) at 1) hostpart))
+                (if bare? (Str8 sub 1 (- hn 2) host) host)
                 (if (= (Str8 length path) 0) "." path))))))
 
 ; The shell's quoting of a path for the remote command.

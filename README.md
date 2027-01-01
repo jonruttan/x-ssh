@@ -124,11 +124,13 @@ nistp521), for host keys and user keys, at either end.
   ServerAliveInterval,
   ServerAliveCountMax, ChannelTimeout (`global=`), SendEnv, SetEnv,
   RemoteCommand, ProxyCommand, ProxyJump, SessionType, StdinNull,
-  LogLevel, Ciphers, MACs, Compression, IgnoreUnknown, AddressFamily (any or inet:
-  IPv6 is not served), BindAddress, EscapeChar, ForkAfterAuthentication,
+  LogLevel, Ciphers, MACs, Compression, IgnoreUnknown, AddressFamily,
+  BindAddress, EscapeChar, ForkAfterAuthentication,
   SyslogFacility, KnownHostsCommand (run without a shell before the key
   exchange and once the server's key is in, its output read as
-  known_hosts lines).  A new
+  known_hosts lines).  A host's addresses, IPv4 and IPv6, are tried in
+  the resolver's order until one connects; a forward without an address
+  listens on the loopback in each family.  A new
   host is asked about at the terminal under StrictHostKeyChecking ask,
   as OpenSSH asks; a changed key is always refused, and so is a key an
   `@revoked` line names for the host, or a RevokedHostKeys file names,
@@ -150,7 +152,9 @@ nistp521), for host keys and user keys, at either end.
   USER, LOGNAME, HOME and SHELL from the entry.  The configuration is
   sshd_config(5)'s: `-o` options, then `/etc/ssh/sshd_config` (or `-f`'s
   file), with `Include`; `-h` adds a HostKey, `-p` a Port in place of the
-  file's.  Served keywords: Port, ListenAddress, HostKey (Ed25519, RSA
+  file's, `-4` and `-6` AddressFamily.  Served keywords: Port,
+  AddressFamily, ListenAddress (every interface in each family by
+  default), HostKey (Ed25519, RSA
   or ECDSA, one of each type, OpenSSH's or Dropbear's file; one under a
   passphrase is refused, as OpenSSH's sshd refuses it), HostCertificate
   (each beside the host key it certifies, offered under its
@@ -284,8 +288,9 @@ Dropbear's and OpenSSH's clients, `scp.sh` runs scp from either end, and
 `agent.sh` pairs ssh-agent and ssh-add with OpenSSH's and forwards the agent.
 `sshd.sh` drives the client against OpenSSH's server, run unprivileged:
 forwards, and Unix sockets at either end; `mux.sh` pairs its connection
-sharing with OpenSSH's, either end the master.
-All but `sshd.sh` and `mux.sh` take a built Dropbear's directory.
+sharing with OpenSSH's, either end the master; `ipv6.sh` runs either end
+over `::1` beside OpenSSH's.
+All but `sshd.sh`, `mux.sh` and `ipv6.sh` take a built Dropbear's directory.
 
 `tests/linux/run.sh` is the Linux leg: password logins, which want a
 shadow file and a known password, a root server's other users, and a
@@ -324,7 +329,7 @@ container or x-os; where a connection has to be relied on, use OpenSSH.
   security-key (`sk-`) key types,
   hostbased and GSSAPI authentication, keyboard-interactive at the
   server (OpenSSH's serves it only through PAM or BSD auth),
-  IPv6, and a proxy client's agent forwarding, which
+  and a proxy client's agent forwarding, which
   OpenSSH's master does not serve either.
 
 ## Install and test
@@ -365,6 +370,7 @@ tables, and rows that `make card` runs, none of which needs a server.
     lib/ssh/sftp.x        SFTP, the server's end
     lib/ssh/sftp-client.x SFTP, the client's end
     lib/ssh/agent.x       ssh-agent and ssh-add, and the agent's protocol from the client's end
+    lib/ssh/addr.x        addresses: a name's, in turn, and a forward's listeners
     lib/ssh/sys.x         the process: who it runs as, its children, its errors
     lib/ssh/cli.x         the command line: ssh-programs, ssh-plan, ssh-main
     tests/                the spec suite and its runner, gate, harness and oracles

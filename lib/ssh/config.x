@@ -431,36 +431,85 @@
       (List fold (fn (_ acc n) (+ (* acc 256) n)) 0 ns)
       ())))
 
+; A 16-bit group's hex digits, one to four, as a number, or ().
+(def %group
+  (fn (_ t)
+    (def n (Str8 length t))
+    (if (if (< n 1) #t (> n 4)) ()
+      ((fn (self i acc)
+         (if (= i n) acc
+           ((fn (_ d) (if (null? d) () (self (+ i 1) (+ (* acc 16) d)))) (Str8 index-of (Str8 downcase (Str8 sub i 1 t)) "0123456789abcdef"))))
+       0 0))))
+
+; An IPv6 address as its eight 16-bit groups (RFC 4291 2.2), a zone after
+; it left off, or () when it is not one: `::` once at most for a run of
+; zeros, the last two groups perhaps a dotted quad.
+(def ssh-config-ipv6
+  (fn (_ text)
+    (def z (Str8 index-of "%" text))
+    (def a (if (null? z) text (Str8 sub 0 z text)))
+    (def n (Str8 length a))
+    (def gap (Str8 index-of "::" a))
+    ; a side's groups, #f when one does not read; last? when it ends the address
+    (def side
+      (fn (_ t last?)
+        (if (= (Str8 length t) 0) ()
+          ((fn (self ts acc)
+             (if (null? ts) (List reverse acc)
+               (do (def g (%group (first ts)))
+                   (def quad (if (if last? (null? (rest ts)) #f) (ssh-config-ipv4 (first ts)) ()))
+                   (match ((not (null? g)) (self (rest ts) (pair g acc)))
+                          ((not (null? quad)) (self (rest ts) (pair (& quad 65535) (pair (>> quad 16) acc))))
+                          (#t #f)))))
+           (Str8 split ":" t) ()))))
+    (def head (side (if (null? gap) a (Str8 sub 0 gap a)) (null? gap)))
+    (def tail (if (null? gap) () (side (Str8 sub (+ gap 2) (- n gap 2) a) #t)))
+    (if (if (eq? head #f) #t (eq? tail #f)) ()
+      (do (def short (- 8 (+ (List length head) (List length tail))))
+          (match ((null? gap) (if (= short 0) head ()))
+                 ((< short 1) ())
+                 (#t (List append head (List map (fn (_ i) 0) (List range 0 short)) tail)))))))
+
+; An address's first bits, the rest zero: a number's for IPv4, groups' for
+; IPv6.
+(def %masked
+  (fn (_ a bits)
+    (def cut (fn (_ n width keep) (match ((<= keep 0) 0) ((>= keep width) n) (#t (<< (>> n (- width keep)) (- width keep))))))
+    (if (pair? a) (List map (fn (_ i) (cut (List ref i a) 16 (- bits (* 16 i)))) (List range 0 8))
+      (cut a 32 bits))))
+
+(def %same-address?
+  (fn (_ a b)
+    (match ((if (pair? a) (pair? b) #f) (List all? (fn (_ i) (= (List ref i a) (List ref i b))) (List range 0 8)))
+           ((if (pair? a) #t (pair? b)) #f)
+           (#t (= a b)))))
+
+; An address as a list's entry holds it: IPv4's number, IPv6's groups, or ().
+(def %address (fn (_ a) (if (null? (Str8 index-of ":" a)) (ssh-config-ipv4 a) (ssh-config-ipv6 a))))
+
 ; An address list, as a certificate's source-address gives it: ADDRESS or
-; ADDRESS/BITS entries split by commas,
-; as ((NUMBER . BITS) ...); #f when an entry does not read, as
+; ADDRESS/BITS entries split by commas, IPv4 or IPv6,
+; as ((ADDRESS . BITS) ...); #f when an entry does not read, as
 ; addr_match_cidr_list refuses it, host bits set past BITS among them.
-; An IPv6 entry reads as (() . BITS) and takes no address, IPv6 not being
-; served.
 (def ssh-config-cidrs
   (fn (_ text)
     (def one
       (fn (_ e)
         (def at (Str8 index-of "/" e))
-        (def a (if (null? at) e (Str8 sub 0 at e)))
-        (def v6 (not (null? (Str8 index-of ":" a))))
-        (def bits (if (null? at) (if v6 128 32) (ssh-config-int-or-nil (Str8 sub (+ at 1) (- (Str8 length e) at 1) e))))
-        (def n (if v6 () (ssh-config-ipv4 a)))
-        (match
-          ((null? bits) #f)
-          (v6 (if (<= bits 128) (pair () bits) #f))
-          ((if (null? n) #t (> bits 32)) #f)
-          ((not (= (<< (>> n (- 32 bits)) (- 32 bits)) n)) #f)
-          (#t (pair n bits)))))
+        (def a (%address (if (null? at) e (Str8 sub 0 at e))))
+        (def width (if (pair? a) 128 32))
+        (def bits (if (null? at) width (ssh-config-int-or-nil (Str8 sub (+ at 1) (- (Str8 length e) at 1) e))))
+        (if (if (null? a) #t (if (null? bits) #t (if (> bits width) #t (not (%same-address? a (%masked a bits)))))) #f
+          (pair a bits))))
     (def es (List map one (Str8 split "," text)))
     (if (List any? (fn (_ e) (not e)) es) #f es)))
 
 ; Whether an address is among an address list's.
 (def ssh-config-cidrs-take?
   (fn (_ cidrs ip)
-    (def n (ssh-config-ipv4 ip))
-    (if (null? n) #f
-      (List any? (fn (_ c) (if (null? (first c)) #f ((fn (_ k) (= (>> n k) (>> (first c) k))) (- 32 (rest c))))) cidrs))))
+    (def a (%address ip))
+    (if (null? a) #f
+      (List any? (fn (_ c) (if (eq? (pair? a) (pair? (first c))) (%same-address? (first c) (%masked a (rest c))) #f)) cidrs))))
 
 
 (provide ssh/config ssh-config-words ssh-config-wild? ssh-config-patterns? ssh-config-time ssh-config-tilde
@@ -468,4 +517,4 @@
   ssh-config-sshd-keywords ssh-config-ssh-keywords
   ssh-config-line ssh-config-bad ssh-config-arg ssh-config-one ssh-config-choice ssh-config-yes? ssh-config-int-or-nil
   ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-rekey-limit ssh-config-algorithms
-  ssh-config-ipv4 ssh-config-cidrs ssh-config-cidrs-take? ssh-config-glob)
+  ssh-config-ipv4 ssh-config-ipv6 ssh-config-cidrs ssh-config-cidrs-take? ssh-config-glob)

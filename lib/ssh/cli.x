@@ -40,7 +40,9 @@
 (def ssh-programs
   (list
     (%row (lit server) "sshd" "the server" "[options]"
-      (list (Opts flag "-D" "Do not detach and become a daemon")
+      (list (Opts flag "-4" "Use IPv4 addresses only, as AddressFamily inet")
+            (Opts flag "-6" "Use IPv6 addresses only, as AddressFamily inet6")
+            (Opts flag "-D" "Do not detach and become a daemon")
             (Opts flag "-d" "Debug mode: one connection, not forked, the log on standard error")
             (Opts flag "-e" "Write the log to standard error instead of the system log")
             (Opts arg "-E" "log_file" "Append the log to log_file instead of the system log")
@@ -54,7 +56,7 @@
             %version-row))
     (%row (lit client) "ssh" "the client" "[options] destination [command]"
       (list (Opts flag "-4" "Use IPv4 addresses only, as AddressFamily inet")
-            (Opts flag "-6" "Use IPv6 addresses only, as AddressFamily inet6 (none is served)")
+            (Opts flag "-6" "Use IPv6 addresses only, as AddressFamily inet6")
             (Opts flag "-A" "Forward the agent, as ForwardAgent yes")
             (Opts flag "-a" "Do not forward the agent, as ForwardAgent no")
             (Opts arg "-b" "bind_address" "Connect from this local address, as BindAddress")
@@ -269,9 +271,9 @@
 (def %value (fn (_ o flag) (if (Opts on? o flag) (Opts value o flag) ())))
 
 ; The server's line: (server (serve CONFIG OPTIONS MODE) 0).  OPTIONS are
-; configuration lines, -q's and -d's log level, -o's, -h's host keys and
-; -p's ports, ahead of the file's; MODE is (FOREGROUND DEBUG STDERR
-; LOGFILE TEST PRINT).
+; configuration lines, -q's and -d's log level, -4's or -6's family,
+; -o's, -h's host keys and -p's ports, ahead of the file's; MODE is
+; (FOREGROUND DEBUG STDERR LOGFILE TEST PRINT).
 (def %server-plan
   (fn (_ o decl)
     (def debug (Opts on? o "-d"))
@@ -283,6 +285,7 @@
                   (List append
                     (if (Opts on? o "-q") (list "LogLevel QUIET") ())
                     (if debug (list "LogLevel DEBUG1") ())
+                    (%family-line (%families o))
                     (Opts values o "-o")
                     (List map (fn (_ h) (Str8 append "HostKey \"" h "\"")) (Opts values o "-h"))
                     (List map (fn (_ p) (Str8 append "Port " p)) (Opts values o "-p")))
@@ -291,7 +294,8 @@
             0))))
 
 ; A destination, [user@]host or ssh://[user@]host[:port], as (USER HOST
-; PORT), the absent parts ().
+; PORT), the absent parts (); or () for a URI whose host has colons in
+; it, in brackets or not, which OpenSSH does not read either.
 (def ssh-destination
   (fn (_ d)
     (def url (if (> (Str8 length d) 6) (str=? (Str8 sub 0 6 d) "ssh://") #f))
@@ -301,7 +305,8 @@
     (def user (if (null? at) () (Str8 sub 0 at s)))
     (def hp (if (null? at) s (rest-of s (+ at 1))))
     (def colon (if url (Str8 index-of ":" hp) ()))
-    (list user (if (null? colon) hp (Str8 sub 0 colon hp)) (if (null? colon) () (rest-of hp (+ colon 1))))))
+    (if (if (null? colon) #f (not (null? (Str8 index-of ":" (rest-of hp (+ colon 1)))))) ()
+      (list user (if (null? colon) hp (Str8 sub 0 colon hp)) (if (null? colon) () (rest-of hp (+ colon 1)))))))
 
 ; -4 and -6 as given, in order: scp and sftp pass them to ssh, which
 ; takes the last.
@@ -334,7 +339,7 @@
         (list (lit client) (Str8 append "Unsupported query \"" (Opts value o "-Q") "\"\r\n") 255))
       ((not (null? query)) (list (lit client) (list (lit query) query) 0))
       ((not (null? bad-escape)) (list (lit client) (Str8 append "Bad escape character '" bad-escape "'.\n") 255))
-      ((null? ops) (list (lit client) (Opts usage decl) 255))
+      ((if (null? ops) #t (null? (ssh-destination (first ops)))) (list (lit client) (Opts usage decl) 255))
       ((> (List length jumps) 1)
         (list (lit client) "Only a single -J option is permitted (use commas to separate multiple jump hops)\r\n" 255))
       ((if (null? jumps) #f (%proxy-command-before-j? args))

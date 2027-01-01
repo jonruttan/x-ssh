@@ -38,7 +38,8 @@
   ssh-config-tilde ssh-config-time ssh-config-patterns? ssh-config-ssh-keywords
   ssh-config-line ssh-config-bad ssh-config-arg ssh-config-one ssh-config-choice ssh-config-yes? ssh-config-int-or-nil
   ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-rekey-limit ssh-config-algorithms)
-(import ssh/sys ssh-sys-me ssh-sys-proxy ssh-sys-connect ssh-sys-output ssh-sys-after-op ssh-sys-hostname)
+(import ssh/sys ssh-sys-me ssh-sys-proxy ssh-sys-output ssh-sys-after-op ssh-sys-hostname)
+(import ssh/addr ssh-addr-family! ssh-addr-destination ssh-addr-like)
 (import ssh/mux ssh-mux-connect ssh-mux-greet! ssh-mux-info ssh-mux-alive? ssh-mux-command ssh-mux-terminate ssh-mux-stop-listening
   ssh-mux-open-session ssh-mux-open-stdio ssh-mux-wait ssh-mux-forward! ssh-mux-forward-key
   ssh-mux-fwd-local ssh-mux-fwd-remote ssh-mux-fwd-dynamic ssh-mux-proxy!)
@@ -81,21 +82,14 @@
 ; trace line with.
 (def %ms (fn (_) (%num (/ (Sys clock) 1000))))
 
-; A dotted address for a name: what the resolver says, or the name when
-; it already is one.
-(def %address
-  (fn (_ host)
-    (def r (Socket resolve host))
-    (if (null? r) host (if (pair? r) (first r) r))))
-
 (def %get (fn (_ s k) (rest (List find (fn (_ p) (eq? (first p) k)) s))))
 
 ; --- the settings ----------------------------------------------------------
 
 ; What ssh_config may say that this client does not do: refused unless
-; given the value that leaves it off, or one of the values served.
+; given the value that leaves it off.
 (def %refused
-  (list (pair "tunnel" "no") (pair "addressfamily" (list "any" "inet"))))
+  (list (pair "tunnel" "no")))
 
 ; An escape character, -e's or EscapeChar's: a character, ^X for its
 ; control character, or none -- as the character's number, none, or ()
@@ -173,10 +167,30 @@
 ; A RemoteForward given only `[bind_address:]port` is a
 ; remote dynamic one, (ADDRESS PORT () 0 GIVEN () ()): its connections
 ; say where they go by SOCKS.
+; A forward's words, split at colons, one in brackets whole and bare of
+; them, as OpenSSH's hpdelim reads an IPv6 address; () when a bracket is
+; not closed, or something but a colon follows it.
+(def %fields
+  (fn (_ s)
+    (def n (Str8 length s))
+    ((fn (self i acc)
+       (def after (Str8 sub i (- n i) s))
+       (def bracket? (if (< i n) (= (str-byte-ref s i) #\[) #f))
+       (def close (if bracket? (Str8 index-of "]" after) ()))
+       (def colon (if bracket? 1 (Str8 index-of ":" after)))
+       (match
+         ((if bracket? (null? close) #f) ())
+         ((if bracket? (= (+ i close 1) n) #f) (List reverse (pair (Str8 sub 1 (- close 1) after) acc)))
+         ((if bracket? (not (= (str-byte-ref s (+ i close 1)) #\:)) #f) ())
+         (bracket? (self (+ i close 2) (pair (Str8 sub 1 (- close 1) after) acc)))
+         ((null? colon) (List reverse (pair after acc)))
+         (#t (self (+ i colon 1) (pair (Str8 sub 0 colon after) acc)))))
+     0 ())))
+
 (def %forward
   (fn (_ l gateway what remote?)
     (def spec (Str8 join ":" (first (rest l))))
-    (def parts (Str8 split ":" spec))
+    (def parts (%fields spec))
     (def n (List length parts))
     (def part (fn (_ i) (List ref i parts)))
     (def path? (fn (_ t) (not (null? (Str8 index-of "/" t)))))
@@ -1287,28 +1301,36 @@
     (def host (%get s (lit hostname)))
     (def port (%get s (lit port)))
     (def bind (%get s (lit bind)))
-    ; through a proxy command there is no address of the host's own
-    (def addr (if (null? proxy) (%address host) ()))
-    ; the connection, from BindAddress's address when it names one; a
-    ; failure is (failed . WORDS), logged as OpenSSH logs it
-    (def fd
-      (if (not (null? proxy)) (if (null? spawned) () (rest spawned))
-        (guard (e (pair (lit failed) (Err text e)))
-          (def from
-            (if (null? bind) ()
-              (guard (e2 (do (%log (Str8 append "getaddrinfo: " bind ": " (ssh-sys-after-op (Err text e2))))
-                             (Err raise 'value "connect: failure" ())))
-                (%address bind))))
-          (ssh-sys-connect addr port from))))
-    (def failed (if (pair? fd) (eq? (first fd) (lit failed)) #f))
+    ; the connection, (FD . ADDRESS), each of the host's addresses tried
+    ; in turn from BindAddress's address when it names one; or the last
+    ; one's failure in OpenSSH's words, each address's logged as OpenSSH
+    ; logs it.  Through a proxy command there is no address of the host's
+    ; own.
+    (def attempt
+      (fn (_ a)
+        (unless (null? tr) (tr (Str8 append "Connecting to " host " [" a "] port " (%num port) ".")))
+        (def from
+          (if (null? bind) ()
+            (guard (e (do (%log (Str8 append "getaddrinfo: " bind ": " (ssh-sys-after-op (Err text e)))) "failure"))
+              (ssh-addr-like bind a))))
+        (if (str? from) from
+          (guard (e (do (def words (ssh-sys-after-op (Err text e)))
+                        (if (eq? (Assoc get 'op (e data)) 'bind)
+                          (do (%log (Str8 append "bind " bind ": " words)) "failure")
+                          (do (unless (null? tr) (tr (Str8 append "connect to address " a " port " (%num port) ": " words))) words))))
+            (pair (if (null? from) (Socket tcp-connect a port) (Socket tcp-connect a port (first from))) a)))))
+    (def made
+      (if (not (null? proxy)) (if (null? spawned) () (pair (rest spawned) ()))
+        ((fn (self as)
+           (def r (attempt (first as)))
+           (if (if (pair? r) #t (null? (rest as))) r (self (rest as))))
+         (guard (e (Err raise 'value (Str8 append "ssh: Could not resolve hostname " host ": " (ssh-sys-after-op (Err text e))) ()))
+           (ssh-addr-destination host)))))
+    (def fd (if (pair? made) (first made) ()))
+    (def addr (if (pair? made) (rest made) ()))
     (match
-      (failed
-        (do (def words (ssh-sys-after-op (rest fd)))
-            (if (str=? (Str8 sub 0 (if (< (Str8 length (rest fd)) 5) 0 5) (rest fd)) "bind:")
-              (do (%log (Str8 append "bind " bind ": " words))
-                  (%log (Str8 append "ssh: connect to host " host " port " (%num port) ": failure")))
-              (%log (Str8 append "ssh: connect to host " host " port " (%num port) ": " words)))
-            255))
+      ((str? made)
+        (do (%log (Str8 append "ssh: connect to host " host " port " (%num port) ": " made)) 255))
       ((null? fd) (do (%log "ssh: the proxy command could not be started") 255))
       (#t
       (guard (e (do (%log (match ((str=? (Err text e) "keepalive") (Str8 append "Timeout, server " host " not responding."))
@@ -1317,8 +1339,7 @@
                     (guard (e2 ()) (Socket close fd))
                     255))
         (unless (null? tr)
-          (tr (if (null? proxy) (Str8 append "Connecting to " host " [" addr "] port " (%num port) ".")
-                (Str8 append "Executing proxy command: exec " proxy))))
+          (unless (null? proxy) (tr (Str8 append "Executing proxy command: exec " proxy))))
         (def c (ssh-open fd tr))
         (ssh-engines! c)
         ; a proxy that ends before the versions are exchanged is a
@@ -1382,9 +1403,9 @@
             (if (if (%get s (lit stdin-null)) #t (if (null? run-command) (null? run-stdio) #f)) () %stdin)
             (fn (_ buf start len) (File write 1 (ssh-copy buf start len) len))
             (fn (_ buf start len) (File write 2 (ssh-copy buf start len) len))
-            (List map (fn (_ f) (pair (if (null? (first f)) () (%address (first f))) (rest f))) (%local-forwards s))
+            (%local-forwards s)
             (%get s (lit remotes))
-            (if (null? run-stdio) () (pair (%address (first run-stdio)) (rest run-stdio)))
+            run-stdio
             ((fn (_ l) (if proxy? (pair 0 (rest l)) l)) (%get s (lit limits)))
             (%environment s)
             (if tty? (list term (fn (_) (Term window %stdin)) modes (%get s (lit escape))) ())
@@ -1455,6 +1476,7 @@
             255)
         (do (def s (pair (pair (lit config-file) config) (ssh-client-settings lines host local)))
             (obj-set! %log-to 3 (Str8 ->sym (%get s (lit facility))))
+            (ssh-addr-family! (%get s (lit family)))
             ; -W's host:port, the host in brackets when it holds colons
             (def stdio (if (null? (List ref 4 plan)) ()
                          ((fn (_ hp)

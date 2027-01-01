@@ -128,9 +128,9 @@ x -l ssh -- sshd -t -h /nosuch 2>&1 | sed 1q -> Unable to load host key: /nosuch
 |---------------------------------------------|-------------------------------|
 | it has had no independent review            | reviewed for decades          |
 | the key exchange is curve25519-sha256 only  | several                       |
-| no certificates or `sk-` keys               | both                          |
-| publickey and password only                 | keyboard-interactive, GSSAPI  |
-| no compression, no IPv6                     | both                          |
+| no `sk-` keys                               | served                        |
+| no GSSAPI or host-based authentication      | both                          |
+| the server asks for no keyboard-interactive | it does                       |
 | the server has no privilege separation      | it has                        |
 | the arithmetic is not constant-time         | it is                         |
 

@@ -34,6 +34,7 @@
 (import x/sys/gc)
 (import ssh/tty ssh-tty-modes-encode)
 (import ssh/sys ssh-sys-umask ssh-sys-hostname ssh-sys-local)
+(import ssh/addr ssh-addr-connect ssh-addr-listen)
 (import ssh/ask ssh-askpass)
 (import ssh/mux ssh-mux-hello ssh-mux-new-session ssh-mux-alive-check ssh-mux-terminate ssh-mux-new-stdio-fwd
   ssh-mux-stop-listening ssh-mux-permission-denied ssh-mux-failure ssh-mux-exit-message ssh-mux-alive
@@ -140,12 +141,6 @@
 
 (def %moved! (fn (_ run n) (%rn! run %MOVED (+ (%rn run %MOVED) n))))
 
-; A dotted address for a name: what the resolver says, or the name when
-; it already is one.
-(def %address
-  (fn (_ host)
-    (def r (Socket resolve host))
-    (if (null? r) host (if (pair? r) (first r) r))))
 
 ; A channel added to the table, numbered next.
 (def %channel!
@@ -247,22 +242,22 @@
     (def i (Str8 index-of ": " m))
     (if (null? i) m (Str8 sub (+ i 2) (- (Str8 length m) i 2) m))))
 
-; A forward's listener, (FD HOST PORT CPATH), or () for a socket's that
-; cannot be made; sl is (MASK . UNLINK).
+; A forward's listeners, (FD HOST PORT CPATH) each: one an address its
+; bind stands for, or a socket's one; () when none can be made, said as
+; OpenSSH says it.  sl is (MASK . UNLINK).
 (def %listen
   (fn (_ f sl)
     (def lpath (List ref 5 f))
     (if (null? lpath)
-      (list (if (null? (first f)) (Socket tcp-listen (List ref 1 f)) (Socket tcp-listen-on (first f) (List ref 1 f)))
-            (List ref 2 f) (List ref 3 f) (List ref 6 f))
+      (List map (fn (_ fd) (list fd (List ref 2 f) (List ref 3 f) (List ref 6 f)))
+        (ssh-addr-listen (first f) (List ref 1 f) (fn (_ text error?) (when error? (%say (Str8 append text "\n"))))))
       (do (when (rest sl) (guard (e ()) (File unlink lpath)))
           (def old (ssh-sys-umask (first sl)))
-          (def fd (guard (e (do (%say (Str8 append "unix_listener: cannot bind to path " lpath ": " (%reason e)
-                                                    "\nCould not request local forwarding.\n"))
+          (def fd (guard (e (do (%say (Str8 append "unix_listener: cannot bind to path " lpath ": " (%reason e) "\n"))
                                 ()))
                     (Socket unix-listen lpath)))
           (ssh-sys-umask old)
-          (if (null? fd) () (list fd (List ref 2 f) (List ref 3 f) (List ref 6 f)))))))
+          (if (null? fd) () (list (list fd (List ref 2 f) (List ref 3 f) (List ref 6 f))))))))
 
 ; --- DynamicForward: SOCKS (RFC 1928, and SOCKS 4 and 4a) -------------------
 ;
@@ -480,7 +475,7 @@
                      (do (def host (List ref 1 next))
                          (def port (List ref 2 next))
                          (def fd (if (%open-allowed? (%rn run %OPEN) host port)
-                                   (guard (e ()) (Socket tcp-connect (%address host) port))
+                                   (guard (e ()) (ssh-addr-connect host port))
                                    ()))
                          (if (null? fd)
                            (%shut! c ch)
@@ -574,7 +569,7 @@
               ((null? remote) ())
               (socks? ())
               ((not (null? (List ref 6 remote))) (guard (e ()) (Socket unix-connect (List ref 6 remote))))
-              (#t (guard (e ()) (Socket tcp-connect (%address (List ref 2 remote)) (List ref 3 remote))))))
+              (#t (guard (e ()) (ssh-addr-connect (List ref 2 remote) (List ref 3 remote))))))
     (def asked (if agent? #t (not (null? remote))))
     (if (if (null? fd) (not socks?) #f)
       (do (def no (%packet-of %msg-channel-open-failure))
@@ -1041,7 +1036,7 @@
                      ((null? given) (if (if (List ref 4 (%rn run %CONTROL)) (not (= t ssh-mux-fwd-remote)) #f) () "localhost"))
                      ((str=? given "*") ())
                      (#t given)))
-    (list (if (if (null? addr) #t (= t ssh-mux-fwd-remote)) addr (%address addr))
+    (list addr
           (if (null? lpath) lport ())
           (match ((= t ssh-mux-fwd-dynamic) #f) ((not (null? cpath)) ()) ((str=? chost "") ()) (#t chost))
           (match ((= t ssh-mux-fwd-dynamic) #f) ((not (null? cpath)) ()) (#t cport))
@@ -1088,7 +1083,7 @@
         (do (def l (guard (e ()) (%listen (%forward-of run key) (%rn run %SL))))
             (if (null? l)
               (ssh-mux-send! fd (ssh-mux-reply-error ssh-mux-failure rid "Port forwarding failed"))
-              (do (%rn! run %LISTENERS (List append (%rn run %LISTENERS) (list l)))
+              (do (%rn! run %LISTENERS (List append (%rn run %LISTENERS) l))
                   (%rn! run %FWDS (List append (%rn run %FWDS) (list (list key l))))
                   (ssh-mux-send! fd (ssh-mux-reply-ok rid)))))))))
 
@@ -1116,8 +1111,8 @@
                       (ssh-put-text req (List ref 5 thing))))
                 (%send c req)
                 (%rn! run %REMOTES (List filter (fn (_ x) (not (same? x thing))) (%rn run %REMOTES))))
-            (do (guard (e ()) (Socket close (first thing)))
-                (%rn! run %LISTENERS (List filter (fn (_ x) (not (same? x thing))) (%rn run %LISTENERS)))))
+            (do (List for-each (fn (_ l) (guard (e ()) (Socket close (first l)))) thing)
+                (%rn! run %LISTENERS (List filter (fn (_ x) (not (List any? (fn (_ l) (same? x l)) thing))) (%rn run %LISTENERS)))))
           (ssh-mux-send! fd (ssh-mux-reply-ok rid))))))
 
 ; n descriptors a client passes after its request: them, or () when any
@@ -1579,13 +1574,15 @@
     (%rn! run %REMOTES remotes) (%rn! run %UNANSWERED ()) (%rn! run %RUN-AGENT agent)
     (%rn! run %SOCKS ()) (%rn! run %OPEN open) (%rn! run %CONTROLS ()) (%rn! run %ENDED #f)
     (%rn! run %CONTROL control) (%rn! run %STOPPED #f) (%rn! run %DEADLINE ()) (%rn! run %SL streamlocal) (%rn! run %PROXIED ())
-    ; each forward with its listener, and as the wire says it, so that a
+    ; each forward with its listeners, and as the wire says it, so that a
     ; sharing client asking for it again finds it, or closes it
     (def held (List filter (fn (_ x) (not (null? (List ref 1 x))))
                 (List map (fn (_ f) (list (ssh-mux-forward-key (if (eq? (List ref 2 f) #f) ssh-mux-fwd-dynamic ssh-mux-fwd-local) f)
                                           (%listen f streamlocal)))
                   forwards)))
-    (%rn! run %LISTENERS (List map (fn (_ x) (List ref 1 x)) held))
+    ; said once, when there is none to listen on, as OpenSSH says it
+    (when (if (null? held) (not (null? forwards)) #f) (%say "Could not request local forwarding.\n"))
+    (%rn! run %LISTENERS (List flat-map (fn (_ x) (List ref 1 x)) held))
     (%rn! run %FWDS (List append held (List map (fn (_ r) (list (ssh-mux-forward-key ssh-mux-fwd-remote r) r)) remotes)))
     (List for-each (fn (_ r) (%ask-remote! c run r ())) remotes)
     (unless (null? command) (%open-session! c run command input on-out on-err tty env agent))

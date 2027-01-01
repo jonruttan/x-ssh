@@ -17,12 +17,14 @@ OpenSSH's and git as the oracles.
 
 ```ssh
 (import ssh/server ssh-server-settings)
-(display ((eval (lit %print) (module ssh/server)) (ssh-server-settings ())))
+; the listeners' order is the system's: they have a spec of their own
+(display (Str8 join "\n" (List filter (fn (_ l) (null? (Str8 index-of "listenaddress" l)))
+  (Str8 split "\n" ((eval (lit %print) (module ssh/server)) (ssh-server-settings ()))))))
 ```
 ---
 ```output
 port 22
-listenaddress 0.0.0.0:22
+addressfamily any
 hostkey /etc/ssh/ssh_host_rsa_key
 hostkey /etc/ssh/ssh_host_ecdsa_key
 hostkey /etc/ssh/ssh_host_ed25519_key
@@ -70,6 +72,29 @@ RekeyLimit 0 0
 ---
     ((2222) (("127.0.0.1" . 2222) ("::1" . 2200)) #f (30 3 300) ("LANG" "LC_*"))
 
+### listeners: every interface in each family, AddressFamily's alone, an address's own, one that does not read
+
+The two families' order is the system's.
+
+```ssh
+(import ssh/server ssh-server-settings)
+(import ssh/config ssh-config-options)
+(def %ls (fn (_ opts)
+  (guard (e (Str8 sub 0 21 (e msg)))
+    (rest (List find (fn (_ p) (eq? (first p) (lit listen))) (ssh-server-settings (ssh-config-options opts)))))))
+(def %all (%ls ()))
+(def %each (List map %ls (list (list "AddressFamily inet") (list "AddressFamily inet6" "Port 1" "Port 2")
+  (list "ListenAddress ::1" "ListenAddress [::1]:99" "ListenAddress 0.0.0.0")
+  (list "AddressFamily inet" "ListenAddress ::1") (list "ListenAddress *"))))
+; both families again, for the specs after
+(def %after (%ls ()))
+(write (list (List length %all)
+  (List map (fn (_ h) (List any? (fn (_ l) (str=? (first l) h)) %all)) (list "0.0.0.0" "::"))
+  %each))
+```
+---
+    (2 (#t #t) ((("0.0.0.0" . 22)) (("::" . 1) ("::" . 2)) (("::1" . 22) ("::1" . 99) ("0.0.0.0" . 22)) "bad addr or host: ::1" "bad addr or host: * ("))
+
 ### a value OpenSSH refuses is refused in its words
 
 ```ssh
@@ -116,15 +141,26 @@ subsystem sftp internal-sftp -R
 ### a certificate's source-address: addresses and CIDR blocks, refused when one does not read
 
 An entry with host bits set past its length does not read, as OpenSSH's
-addr_match_cidr_list has it; an IPv6 entry reads and takes no address.
+addr_match_cidr_list has it; an IPv6 entry takes IPv6 addresses alone.
 
 ```ssh
 (import ssh/config ssh-config-cidrs ssh-config-cidrs-take?)
-(write (list (List map ssh-config-cidrs (list "127.0.0.0/8,10.1.2.3" "10.1.2.3/8" "::1/128" "300.1.1.1" "" "1.2.3.4/33"))
-  (List map (fn (_ ip) (ssh-config-cidrs-take? (ssh-config-cidrs "127.0.0.0/8,10.1.2.3,::1") ip)) (list "127.0.0.1" "10.1.2.3" "10.1.2.4" "128.0.0.1"))))
+(write (list (List map ssh-config-cidrs (list "127.0.0.0/8,10.1.2.3" "10.1.2.3/8" "::1/128" "300.1.1.1" "" "1.2.3.4/33" "::1/64" "::/129"))
+  (List map (fn (_ ip) (ssh-config-cidrs-take? (ssh-config-cidrs "127.0.0.0/8,10.1.2.3,::1,2001:db8:8000::/33") ip))
+    (list "127.0.0.1" "10.1.2.3" "10.1.2.4" "128.0.0.1" "::1" "::2" "2001:db8:8000::5" "2001:db8:7fff::5" "fe80::1%lo0"))))
 ```
 ---
-    ((((2130706432 . 8) (167838211 . 32)) #f ((() . 128)) #f #f #f) (#t #t #f #f))
+    ((((2130706432 . 8) (167838211 . 32)) #f (((0 0 0 0 0 0 0 1) . 128)) #f #f #f #f #f) (#t #t #f #f #t #f #t #f #f))
+
+### an IPv6 address as its eight groups, a zone left off; () for one that does not read
+
+```ssh
+(import ssh/config ssh-config-ipv6)
+(write (List map ssh-config-ipv6 (list "::" "2001:DB8::ff00:42:8329" "1:2:3:4:5:6:7:8" "::ffff:10.1.2.3" "fe80::1%en0"
+  "1::2::3" "1:2:3:4:5:6:7" "1:2:3:4:5:6:7:8:9" "1:2:3:4:5:6:7::8" ":1" "12345::" "g::" "::1.2.3" "")))
+```
+---
+    ((0 0 0 0 0 0 0 0) (8193 3512 0 0 0 65280 66 33577) (1 2 3 4 5 6 7 8) (0 0 0 0 0 65535 2561 515) (65152 0 0 0 0 0 0 1) () () () () () () () () ())
 
 ### authorized_keys options: (FORCE FROM PRINCIPALS CA PTY PORT AGENT OPENS LISTENS EXPIRY), or the reason they do not read
 

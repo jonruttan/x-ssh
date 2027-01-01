@@ -55,6 +55,7 @@
   ssh-config-count ssh-config-seconds ssh-config-channel-timeout ssh-config-rekey-limit ssh-config-algorithms ssh-config-cidrs ssh-config-cidrs-take?
   ssh-config-wild?)
 (import ssh/sys ssh-sys-me ssh-sys-local ssh-sys-after-op)
+(import ssh/addr ssh-addr-family! ssh-addr-text ssh-addr-all ssh-addr-connect ssh-addr-wild ssh-addr-listen)
 (import ssh/known ssh-revoked-by ssh-revoked-why)
 
 (import x/core/doors obj-ref obj-set! str-byte-ref char->int str-byte-len str-make ffi-dlopen ffi-dlsym ptr-call
@@ -151,7 +152,7 @@
             (ssh-config-bad l (Str8 append kw " leaves out " ours ", the one served")))))))
 
 ; A ListenAddress as (ADDRESS . PORT), PORT () when it names none:
-; host, host:port, [host]:port; 0.0.0.0 or :: is every address, ().
+; host, host:port, [host]:port, an IPv6 address its colons' own.
 (def %listen
   (fn (_ l)
     (def a (ssh-config-arg l))
@@ -161,13 +162,27 @@
     (def split
       (match
         ((if (> n 0) (= (str-byte-ref a 0) #\[) #f)
-          (if (null? close) (ssh-config-bad l "invalid ListenAddress")
+          (if (null? close) (ssh-config-bad l "bad address:port usage")
             (pair (Str8 sub 1 (- close 1) a)
                   (if (< (+ close 1) n) (%port l (Str8 sub (+ close 2) (- n close 2) a)) ()))))
         ((= colons 1) (do (def i (Str8 index-of ":" a)) (pair (Str8 sub 0 i a) (%port l (Str8 sub (+ i 1) (- n i 1) a)))))
         (#t (pair a ()))))
-    (def addr (first split))
-    (pair (if (if (str=? addr "0.0.0.0") #t (if (str=? addr "::") #t (str=? addr "*"))) () addr) (rest split))))
+    split))
+
+; The addresses listened on, (ADDRESS . PORT) each, in the order -T
+; prints them: each ListenAddress under each port, or every interface in
+; each family, a name's addresses last to first, as OpenSSH has them.
+(def %listened
+  (fn (_ listens ports)
+    (def at
+      (fn (_ host port)
+        (def as (if (null? host) (ssh-addr-wild)
+                  (guard (e (Err raise 'value (Str8 append "bad addr or host: " host " (" (ssh-sys-after-op (Err text e)) ")") ()))
+                    (ssh-addr-all host))))
+        (List map (fn (_ a) (pair a port)) (List reverse as))))
+    (List flat-map
+      (fn (_ l) (List flat-map (fn (_ p) (at (first l) p)) (if (null? (rest l)) ports (list (rest l)))))
+      (if (null? listens) (list (pair () ())) listens))))
 
 ; The Subsystem lines: (NAME COMMAND ARG...) each, a name given once, as
 ; OpenSSH's sshd has it.  internal-sftp is served in the server's own
@@ -255,13 +270,14 @@
     (def ports (List map (fn (_ l) (%port l (ssh-config-arg l))) (if (null? from-command-line) port-lines from-command-line)))
     (def ports* (if (null? ports) (list 22) ports))
     (def listens (List map %listen (List filter (fn (_ l) (str=? (first l) "listenaddress")) lines)))
+    (def family (ssh-config-choice lines "addressfamily" (list "any" "inet" "inet6") "any"))
+    (ssh-addr-family! family)
     (def keys (List flat-map (fn (_ a) a) (ssh-config-all lines "hostkey")))
     (def akf (ssh-config-first lines "authorizedkeysfile"))
     (%algorithms lines "kexalgorithms" "curve25519-sha256")
     (list (pair (lit ports) ports*)
-          (pair (lit listen)
-            (if (null? listens) (List map (fn (_ p) (pair () p)) ports*)
-              (List flat-map (fn (_ a) (if (null? (rest a)) (List map (fn (_ p) (pair (first a) p)) ports*) (list a))) listens)))
+          (pair (lit family) family)
+          (pair (lit listen) (%listened listens ports*))
           (pair (lit hostkeys) (if (null? keys) (list "/etc/ssh/ssh_host_rsa_key" "/etc/ssh/ssh_host_ecdsa_key" "/etc/ssh/ssh_host_ed25519_key") keys))
           (pair (lit hostkeys-given) (not (null? keys)))
           (pair (lit hostcerts) (List flat-map (fn (_ a) a) (ssh-config-all lines "hostcertificate")))
@@ -329,7 +345,8 @@
       (List map (fn (_ l) (Str8 append l "\n"))
         (List append
           (List map (fn (_ p) (Str8 append "port " (%num p))) (%get s (lit ports)))
-          (List map (fn (_ a) (Str8 append "listenaddress " (if (null? (first a)) "0.0.0.0" (first a)) ":" (%num (rest a)))) (%get s (lit listen)))
+          (list (Str8 append "addressfamily " (%get s (lit family))))
+          (List map (fn (_ a) (Str8 append "listenaddress " (ssh-addr-text (first a) (rest a)))) (%get s (lit listen)))
           (List map (fn (_ k) (Str8 append "hostkey " k)) (%get s (lit hostkeys)))
           (List map (fn (_ k) (Str8 append "hostcertificate " k)) (%get s (lit hostcerts)))
           (list (Str8 append "pidfile " (if (null? (%get s (lit pidfile))) "none" (%get s (lit pidfile))))
@@ -1465,12 +1482,6 @@
     (ssh-put-text no "")
     (%send c no)))
 
-; A dotted address for a name: what the resolver says, or the name when
-; it already is one.
-(def %address
-  (fn (_ host)
-    (def r (Socket resolve host))
-    (if (null? r) host (if (pair? r) (first r) r))))
 
 ; Whether a key's permitopen or permitlisten pairs take host and port, ()
 ; taking every one: permitopen's host the one asked or "*", as OpenSSH's
@@ -1511,7 +1522,7 @@
         (do (def host (ssh-get-text in))
             (def port (ssh-get-uint32 in))
             (def allowed (if (%rn run %FORWARDING) (%permitted? (%rn run %OPENS) host port #f) #f))
-            (def fd (if allowed (guard (e ()) (Socket tcp-connect (%address host) port)) ()))
+            (def fd (if allowed (guard (e ()) (ssh-addr-connect host port)) ()))
             (match
               ((not (%rn run %FORWARDING)) (%refuse! c sender 1 "port forwarding is disabled"))
               ((not allowed)
@@ -1525,9 +1536,10 @@
       (#t (%refuse! c sender 3 (Str8 append "channel type not served: " type))))))
 
 ; A global request from the client answered: tcpip-forward listens for
-; a remote forward where GatewayPorts says: localhost under no, every
-; interface under yes, under clientspecified the address the client asked,
-; "" or * every one; cancel-tcpip-forward closes that listener; nothing
+; a remote forward where GatewayPorts says: the loopback under no, in
+; both families unless the client asked for one's; every interface under
+; yes; under clientspecified the address the client asked, "" or * every
+; one; cancel-tcpip-forward closes its listeners; nothing
 ; else is served.
 (def %global!
   (fn (_ c run in)
@@ -1539,21 +1551,20 @@
           (do (def address (ssh-get-text in))
               (def port (ssh-get-uint32 in))
               (def gateway (%rn run %GATEWAY))
-              (def bind (match ((str=? gateway "no") "127.0.0.1")
+              (def bind (match ((str=? gateway "no") (if (if (str=? address "127.0.0.1") #t (str=? address "::1")) address "localhost"))
                                ((str=? gateway "yes") ())
                                ((if (str=? address "") #t (str=? address "*")) ())
-                               ((str=? address "localhost") "127.0.0.1")
-                               (#t (%address address))))
+                               (#t address)))
               (def allowed (if (%rn run %REMOTE) (%permitted? (%rn run %LISTENS) address port #t) #f))
               (when (if (%rn run %REMOTE) (not allowed) #f)
                 (%denied run (Str8 append "remote forward to host " address " port " (%num port))))
-              (def fd (if (if allowed (> port 0) #f)
-                        (guard (e ()) (if (null? bind) (Socket tcp-listen port) (Socket tcp-listen-on bind port)))
-                        ()))
-              (unless (null? fd)
+              (def fds (if (if allowed (> port 0) #f)
+                         (ssh-addr-listen bind port (fn (_ text error?) (%log-at (if error? "error" "verbose") text)))
+                         ()))
+              (unless (null? fds)
                 (do (%debug (Str8 append "remote forward on " address ":" (%num port)))
-                    (%rn! run %LISTENERS (List append (%rn run %LISTENERS) (list (list fd address port))))))
-              (not (null? fd))))
+                    (%rn! run %LISTENERS (List append (%rn run %LISTENERS) (List map (fn (_ fd) (list fd address port)) fds)))))
+              (not (null? fds))))
         ((str=? name "cancel-tcpip-forward")
           (do (def address (ssh-get-text in))
               (def port (ssh-get-uint32 in))
@@ -2093,19 +2104,20 @@
                   done))))
     (Socket close fd)))
 
-; The listening sockets, one a ListenAddress and port, each logged; an
-; address that cannot be bound is logged and passed over.
+; The listening sockets, one an address and port, each logged, the last
+; first as OpenSSH opens them; an address that cannot be bound is logged
+; and passed over, and a family the system has not got, under verbose.
 (def %listeners
   (fn (_ s)
     (List flat-map
       (fn (_ a)
-        (def where (Str8 append (if (null? (first a)) "0.0.0.0" (first a)) " port " (%num (rest a))))
-        (def fd (guard (e ()) (if (null? (first a)) (Socket tcp-listen (rest a)) (Socket tcp-listen-on (first a) (rest a)))))
-        (if (null? fd)
-          (do (%log-at "error" (Str8 append "Bind to port " (%num (rest a)) " on " (if (null? (first a)) "0.0.0.0" (first a)) " failed: Address already in use."))
-              ())
-          (do (%log (Str8 append "Server listening on " where ".")) (list fd))))
-      (%get s (lit listen)))))
+        (def fd (guard (e (do (if (eq? (Assoc get 'op (e data)) 'socket) (%log-at "verbose" (Err text e))
+                                (%log-at "error" (Str8 append "Bind to port " (%num (rest a)) " on " (first a) " failed: " (ssh-sys-after-op (Err text e)) ".")))
+                              ()))
+                  (Socket tcp-listen-on (first a) (rest a))))
+        (if (null? fd) ()
+          (do (%log (Str8 append "Server listening on " (first a) " port " (%num (rest a)) ".")) (list fd))))
+      (List reverse (%get s (lit listen))))))
 
 ; The server's plan done: (CONFIG OPTIONS MODE), MODE (FOREGROUND DEBUG
 ; STDERR LOGFILE TEST PRINT).  The configuration settled -- the options,

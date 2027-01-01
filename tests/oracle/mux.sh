@@ -191,9 +191,11 @@ check "forward -- -O forward -R 0 prints the port allocated" \
 	"$(xssh -S "$cm" -O forward -R "0:127.0.0.1:$port" 127.0.0.1 2>/dev/null | grep -c '^[0-9][0-9]*$')" "1"
 for who in ossh xssh; do
 	check "forward -- $who's -O forward of a port taken, said as OpenSSH says it" \
-		"$(status $who -S "$cm" -O forward -L "$port:127.0.0.1:$port" 127.0.0.1 2>&1 | said)" \
+		"$(status $who -S "$cm" -O forward -L "127.0.0.1:$port:127.0.0.1:$port" 127.0.0.1 2>&1 | said)" \
 		"$(printf 'mux_client_forward: forwarding request failed: Port forwarding failed\nmuxclient: master forward request failed\nstatus 255')"
 done
+check "forward -- a port taken on 127.0.0.1 alone, listened for on ::1" \
+	"$(status ossh -S "$cm" -O forward -L "$port:127.0.0.1:$port" 127.0.0.1 2>&1 | said) $(nc -w 2 ::1 "$port" < /dev/null 2>/dev/null | head -c 8)" "status 0 SSH-2.0-"
 check "forward -- OpenSSH's -O cancel, the listener closed" \
 	"$(status ossh -S "$cm" -O cancel -L "$p1:127.0.0.1:$port" 127.0.0.1 2>&1 | said) $(banner $p1)" "status 0 "
 for who in ossh xssh; do

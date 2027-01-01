@@ -14,17 +14,14 @@
 
 (import x/sys/file)
 (import x/sys/posix)
+(import x/sys/socket)
 (import x/platform/syscall os-darwin?)
-(import x/core/doors ffi-dlopen ffi-dlsym ptr-call ptr-ref ptr-set! ptr->int str-make str->ptr str-byte-ref char->int int/ int%)
+(import x/core/doors ffi-dlopen ffi-dlsym ptr-call ptr-ref ptr-set! ptr->int str-make str->ptr)
 
 (def %num (fn (_ n) ((prim-ref (lit convert) (lit to)) n (Type named STRING) 10)))
 
 (def %libc (ffi-dlopen () 1))
 (def %c-socketpair (ffi-dlsym %libc "socketpair"))
-(def %c-socket (ffi-dlsym %libc "socket"))
-(def %c-bind (ffi-dlsym %libc "bind"))
-(def %c-connect (ffi-dlsym %libc "connect"))
-(def %c-close (ffi-dlsym %libc "close"))
 (def %c-umask (ffi-dlsym %libc "umask"))
 (def %c-sendmsg (ffi-dlsym %libc "sendmsg"))
 (def %c-recvmsg (ffi-dlsym %libc "recvmsg"))
@@ -42,23 +39,21 @@
     (ptr-call %c-gethostname p 255)
     ((fn (self i) (if (= (ptr-ref p i 1) 0) (Str8 sub 0 i s) (self (+ i 1)))) 0)))
 
-; The local end of a TCP connection, as getsockname says it: (QUAD .
-; PORT), or () for a descriptor that is not an IPv4 socket -- a
-; ProxyCommand's socket pair among them.  AF_INET is 2 on both systems,
-; Darwin's sockaddr_in its length byte first, Linux's its family two
-; bytes, the low first.
+; The local end of a TCP connection: (HOST . PORT), or () for a
+; descriptor that is not one -- a ProxyCommand's socket pair among them.
+; The family is getsockname's: Darwin's sockaddr has its length byte
+; before it, Linux's does not; AF_INET is 2, AF_INET6 30 on Darwin and 10
+; on Linux.
 (def %c-getsockname (ffi-dlsym %libc "getsockname"))
 
 (def ssh-sys-local
   (fn (_ fd)
-    (def a (%zeroed 16))
+    (def a (%zeroed 128))
     (def n (%zeroed 4))
-    (ptr-set! (str->ptr n) 0 16 4)
-    (def ap (str->ptr a))
-    (def b (fn (_ i) (& (ptr-ref ap i 1) 255)))
-    (if (if (< (Sys %sign-fold (ptr-call %c-getsockname fd ap (str->ptr n))) 0) #t (not (= (b (if os-darwin? 1 0)) 2))) ()
-      (pair (Str8 append (%num (b 4)) "." (%num (b 5)) "." (%num (b 6)) "." (%num (b 7)))
-            (+ (* 256 (b 2)) (b 3))))))
+    (ptr-set! (str->ptr n) 0 128 4)
+    (def r (Sys %sign-fold (ptr-call %c-getsockname fd (str->ptr a) (str->ptr n))))
+    (def family (& (ptr-ref (str->ptr a) (if os-darwin? 1 0) 1) 255))
+    (if (if (< r 0) #t (not (if (= family 2) #t (= family (if os-darwin? 30 10))))) () (Socket local fd))))
 
 ; --- descriptors over a Unix socket (SCM_RIGHTS) ----------------------------
 ;
@@ -116,43 +111,6 @@
     (def r (Sys %sign-fold (ptr-call %c-recvmsg sock (str->ptr (first m)) 0)))
     (if (if (< r 1) #t (not (if (= (ptr-ref cp %wide 4) %sol) (= (ptr-ref cp (+ %wide 4) 4) 1) #f))) ()
       (ptr-ref cp %cdata 4))))
-
-; A dotted quad's four numbers.
-(def %quad
-  (fn (_ q)
-    (List map (fn (_ t) ((fn (self i n) (if (= i (Str8 length t)) n (self (+ i 1) (+ (* n 10) (- (char->int (str-byte-ref t i)) 48))))) 0 0))
-      (Str8 split "." q))))
-
-; An IPv4 socket address in a GC-owned region, as the system lays it
-; out: Darwin leads with its length and a one-byte family, Linux with a
-; two-byte family; the port is in network order.
-(def %sockaddr
-  (fn (_ quad port)
-    (def s (str-make 16))
-    (def p (str->ptr s))
-    ((fn (self i) (when (< i 16) (ptr-set! p i 0 1) (self (+ i 1)))) 0)
-    (if os-darwin? (do (ptr-set! p 0 16 1) (ptr-set! p 1 2 1)) (ptr-set! p 0 2 1))
-    (ptr-set! p 2 (int/ port 256) 1) (ptr-set! p 3 (int% port 256) 1)
-    ((fn (self os i) (unless (null? os) (ptr-set! p i (first os) 1) (self (rest os) (+ i 1)))) (%quad quad) 4)
-    s))
-
-; A TCP connection to quad:port, from the local address bind when it is
-; not (), as BindAddress makes one: the descriptor, or a label 'io Err
-; whose message is the call's and the system's words, `bind: ...` or
-; `connect: ...`.
-(def ssh-sys-connect
-  (fn (_ quad port bind)
-    (def fd (Sys %sign-fold (ptr-call %c-socket 2 1 0)))
-    (when (< fd 0) (error (Err from-errno (Err errno-of fd) 'socket port)))
-    (def fail (fn (_ r op) (def en (Err errno-of r)) (ptr-call %c-close fd) (error (Err from-errno en op port))))
-    (unless (null? bind)
-      (do (def local (%sockaddr bind 0))
-          (def r (Sys %sign-fold (ptr-call %c-bind fd (str->ptr local) 16)))
-          (when (< r 0) (fail r 'bind))))
-    (def remote (%sockaddr quad port))
-    (def r (Sys %sign-fold (ptr-call %c-connect fd (str->ptr remote) 16)))
-    (when (< r 0) (fail r 'connect))
-    fd))
 
 ; A connected pair of unix-domain stream sockets, (A . B), or () when
 ; the system refuses one.  AF_UNIX and SOCK_STREAM are 1 on Linux and
@@ -226,5 +184,5 @@
 (def ssh-sys-after-op
   (fn (_ m) (def cut (Str8 index-of ": " m)) (if (null? cut) m (Str8 sub (+ cut 2) (- (Str8 length m) cut 2) m))))
 
-(provide ssh/sys ssh-sys-me ssh-sys-spawn ssh-sys-proxy ssh-sys-connect ssh-sys-output ssh-sys-umask ssh-sys-after-op
+(provide ssh/sys ssh-sys-me ssh-sys-spawn ssh-sys-proxy ssh-sys-output ssh-sys-umask ssh-sys-after-op
   ssh-sys-hostname ssh-sys-local ssh-sys-send-fd ssh-sys-recv-fd)
